@@ -105,12 +105,12 @@ export default function AdminDashboard() {
     };
   }, []);
 
-  const showNotice = (type: "ok" | "err", text: string) => {
+  const showNotice = useCallback((type: "ok" | "err", text: string) => {
     setBannerMsg({ type, text });
     setTimeout(() => {
       setBannerMsg((prev) => (prev?.text === text ? null : prev));
-    }, 5000);
-  };
+    }, 6000);
+  }, []);
 
   useEffect(() => {
     fetch("/api/admin/login", { cache: "no-store" })
@@ -123,43 +123,49 @@ export default function AdminDashboard() {
 
   const loadSettings = useCallback(async () => {
     const res = await fetch("/api/admin/settings", { cache: "no-store" });
-    if (res.ok) {
-      const data = await res.json();
-      if (data.settings) setSettings(data.settings);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      showNotice("err", data.error || "Gagal memuat pengaturan toko.");
+      return;
     }
-  }, []);
+    if (data.settings) setSettings(data.settings);
+  }, [showNotice]);
 
   const loadEmployees = useCallback(async () => {
     const res = await fetch("/api/admin/employees", { cache: "no-store" });
-    if (res.ok) {
-      const data = await res.json();
-      const list = (data.employees || []) as Employee[];
-      setEmployees(list);
-
-      const origin =
-        typeof window !== "undefined" ? window.location.origin : "";
-      const entries = await Promise.all(
-        list.map(async (emp) => {
-          const url = `${origin}/absen?token=${emp.access_token}`;
-          const dataUrl = await QRCode.toDataURL(url, {
-            width: 360,
-            margin: 2,
-            color: { dark: "#29180d", light: "#ffffff" },
-          });
-          return [emp.id, dataUrl] as const;
-        })
-      );
-      setQrDataUrls(Object.fromEntries(entries));
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      showNotice("err", data.error || "Gagal memuat data karyawan.");
+      return;
     }
-  }, []);
+    const list = (data.employees || []) as Employee[];
+    setEmployees(list);
+
+    const origin =
+      typeof window !== "undefined" ? window.location.origin : "";
+    const entries = await Promise.all(
+      list.map(async (emp) => {
+        const url = `${origin}/absen?token=${emp.access_token}`;
+        const dataUrl = await QRCode.toDataURL(url, {
+          width: 360,
+          margin: 2,
+          color: { dark: "#29180d", light: "#ffffff" },
+        });
+        return [emp.id, dataUrl] as const;
+      })
+    );
+    setQrDataUrls(Object.fromEntries(entries));
+  }, [showNotice]);
 
   const loadShifts = useCallback(async () => {
     const res = await fetch("/api/admin/shifts", { cache: "no-store" });
-    if (res.ok) {
-      const data = await res.json();
-      setShifts(data.shifts || []);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      showNotice("err", data.error || "Gagal memuat jadwal shift.");
+      return;
     }
-  }, []);
+    setShifts(data.shifts || []);
+  }, [showNotice]);
 
   const loadAttendances = useCallback(async () => {
     if (!logStart || !logEnd) return;
@@ -171,11 +177,13 @@ export default function AdminDashboard() {
     const res = await fetch(`/api/admin/attendances?${params.toString()}`, {
       cache: "no-store",
     });
-    if (res.ok) {
-      const data = await res.json();
-      setAttendances(data.attendances || []);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      showNotice("err", data.error || "Gagal memuat log absensi.");
+      return;
     }
-  }, [logStart, logEnd, logEmpId]);
+    setAttendances(data.attendances || []);
+  }, [logStart, logEnd, logEmpId, showNotice]);
 
   useEffect(() => {
     if (!authenticated) return;
@@ -371,6 +379,32 @@ export default function AdminDashboard() {
       showNotice(
         "err",
         err instanceof Error ? err.message : "Gagal mengubah status karyawan."
+      );
+    }
+  };
+
+  const handleDeleteEmployee = async (emp: Employee) => {
+    if (
+      !confirm(
+        `Hapus permanen "${emp.name}"? Link QR karyawan ini akan langsung tidak berlaku dan riwayat absensinya ikut terhapus.`
+      )
+    ) {
+      return;
+    }
+    try {
+      const res = await fetch(`/api/admin/employees?id=${emp.id}`, {
+        method: "DELETE",
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data.error || "Gagal menghapus karyawan.");
+      }
+      await loadEmployees();
+      showNotice("ok", `Karyawan ${emp.name} & link QR berhasil dihapus.`);
+    } catch (err) {
+      showNotice(
+        "err",
+        err instanceof Error ? err.message : "Gagal menghapus karyawan."
       );
     }
   };
@@ -870,11 +904,11 @@ export default function AdminDashboard() {
                     </button>
                   </div>
 
-                  <div className="flex gap-2 pt-1 border-t border-stone-100">
+                  <div className="flex flex-wrap gap-2 pt-1 border-t border-stone-100">
                     <button
                       type="button"
                       onClick={() => setEditingEmp(emp)}
-                      className="flex-1 inline-flex items-center justify-center gap-1 py-2 rounded-lg bg-amber-50 text-[#4a2c18] text-xs font-semibold"
+                      className="flex-1 inline-flex items-center justify-center gap-1 px-2.5 py-2 rounded-lg bg-amber-50 hover:bg-amber-100 text-[#4a2c18] text-xs font-semibold"
                     >
                       <Edit3 className="w-3.5 h-3.5 shrink-0" />
                       Edit
@@ -882,10 +916,19 @@ export default function AdminDashboard() {
                     <button
                       type="button"
                       onClick={() => handleResetTokenDevice(emp)}
-                      className="flex-1 inline-flex items-center justify-center gap-1 py-2 rounded-lg bg-red-50 text-red-700 text-xs font-semibold"
+                      className="flex-1 inline-flex items-center justify-center gap-1 px-2.5 py-2 rounded-lg bg-amber-50/60 hover:bg-amber-100/70 text-stone-700 text-xs font-semibold whitespace-nowrap"
                     >
                       <RefreshCw className="w-3.5 h-3.5 shrink-0" />
                       Reset QR & HP
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteEmployee(emp)}
+                      title="Hapus Karyawan & Link QR"
+                      className="inline-flex items-center justify-center gap-1 px-3 py-2 rounded-lg bg-red-50 hover:bg-red-100 text-red-700 text-xs font-semibold shrink-0"
+                    >
+                      <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                      Hapus
                     </button>
                   </div>
                 </div>
