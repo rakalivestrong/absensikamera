@@ -31,21 +31,15 @@ export async function POST(request: NextRequest) {
       name: string;
       open_time: string;
       on_time_deadline: string;
-      close_deadline: string;
-      clock_out_time: string;
-      requires_closing_checklist: boolean;
+      close_deadline?: string;
+      clock_out_time?: string;
+      requires_closing_checklist?: boolean;
       is_active?: boolean;
     };
 
-    if (
-      !body.name?.trim() ||
-      !body.open_time ||
-      !body.on_time_deadline ||
-      !body.close_deadline ||
-      !body.clock_out_time
-    ) {
+    if (!body.name?.trim() || !body.open_time || !body.on_time_deadline) {
       return NextResponse.json(
-        { error: "Semua jam shift dan nama wajib diisi." },
+        { error: "Nama shift, jam buka, dan batas tepat waktu wajib diisi." },
         { status: 400 }
       );
     }
@@ -57,9 +51,9 @@ export async function POST(request: NextRequest) {
         name: body.name.trim(),
         open_time: body.open_time,
         on_time_deadline: body.on_time_deadline,
-        close_deadline: body.close_deadline,
-        clock_out_time: body.clock_out_time,
-        requires_closing_checklist: Boolean(body.requires_closing_checklist),
+        close_deadline: body.close_deadline || "23:59",
+        clock_out_time: body.clock_out_time || "23:59",
+        requires_closing_checklist: false,
         is_active: body.is_active !== false,
       })
       .select("*")
@@ -84,9 +78,9 @@ export async function PUT(request: NextRequest) {
       name: string;
       open_time: string;
       on_time_deadline: string;
-      close_deadline: string;
-      clock_out_time: string;
-      requires_closing_checklist: boolean;
+      close_deadline?: string;
+      clock_out_time?: string;
+      requires_closing_checklist?: boolean;
       is_active: boolean;
     };
 
@@ -104,9 +98,9 @@ export async function PUT(request: NextRequest) {
         name: body.name.trim(),
         open_time: body.open_time,
         on_time_deadline: body.on_time_deadline,
-        close_deadline: body.close_deadline,
-        clock_out_time: body.clock_out_time,
-        requires_closing_checklist: Boolean(body.requires_closing_checklist),
+        close_deadline: body.close_deadline || "23:59",
+        clock_out_time: body.clock_out_time || "23:59",
+        requires_closing_checklist: false,
         is_active: Boolean(body.is_active),
       })
       .eq("id", body.id)

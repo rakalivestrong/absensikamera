@@ -12,23 +12,32 @@ export function evaluateShiftWindow(
 ): EvaluatedShift {
   const openSec = timeToSeconds(shift.open_time);
   const onTimeSec = timeToSeconds(shift.on_time_deadline);
-  const closeSec = timeToSeconds(shift.close_deadline);
 
   if (nowSeconds < openSec) {
-    return { ...shift, window_state: "BEFORE_OPEN", late_minutes: 0 };
-  }
-  if (nowSeconds <= onTimeSec) {
-    return { ...shift, window_state: "ON_TIME", late_minutes: 0 };
-  }
-  if (nowSeconds <= closeSec) {
-    const lateMinutes = Math.max(1, Math.ceil((nowSeconds - onTimeSec) / 60));
     return {
       ...shift,
-      window_state: "LATE_ALLOWED",
-      late_minutes: lateMinutes,
+      window_state: "BEFORE_OPEN",
+      late_minutes: 0,
+      late_seconds: 0,
     };
   }
-  return { ...shift, window_state: "CLOSED", late_minutes: 0 };
+  if (nowSeconds <= onTimeSec) {
+    return {
+      ...shift,
+      window_state: "ON_TIME",
+      late_minutes: 0,
+      late_seconds: 0,
+    };
+  }
+
+  const lateSeconds = Math.max(1, nowSeconds - onTimeSec);
+  const lateMinutes = Math.floor(lateSeconds / 60);
+  return {
+    ...shift,
+    window_state: "LATE_ALLOWED",
+    late_minutes: lateMinutes,
+    late_seconds: lateSeconds,
+  };
 }
 
 export interface ComputedAttendanceState {
@@ -48,7 +57,6 @@ export function computeAttendanceState(
   );
 
   const clockInRecord = sorted.find((a) => a.attendance_type === "CLOCK_IN");
-  const clockOutRecord = sorted.find((a) => a.attendance_type === "CLOCK_OUT");
 
   if (!clockInRecord) {
     const openShifts = evaluatedShifts.filter(
@@ -71,11 +79,9 @@ export function computeAttendanceState(
     const lockReason =
       evaluatedShifts.length === 0
         ? "Belum ada jadwal shift aktif. Hubungi Owner."
-        : upcomingShifts.length > 0
-          ? `Belum waktunya absen masuk (${upcomingShifts
-              .map((s) => `${s.name} buka ${formatShortTime(s.open_time)} WIB`)
-              .join(", ")}).`
-          : "Batas waktu absensi masuk telah berakhir, hubungi Owner.";
+        : `Belum waktunya absen masuk (${upcomingShifts
+            .map((s) => `${s.name} buka ${formatShortTime(s.open_time)} WIB`)
+            .join(", ")}).`;
 
     return {
       stage: "NOT_CLOCKED_IN",
@@ -89,39 +95,9 @@ export function computeAttendanceState(
   const activeShift =
     evaluatedShifts.find((s) => s.id === clockInRecord.shift_id) || null;
 
-  if (clockOutRecord) {
-    return {
-      stage: "COMPLETED",
-      allowedActions: [],
-      activeShift,
-      clockInLockReason: null,
-      breakStartedAt: null,
-    };
-  }
-
-  const breakStarts = sorted.filter((a) => a.attendance_type === "BREAK_START");
-  const breakEnds = sorted.filter((a) => a.attendance_type === "BREAK_END");
-  const lastBreakStart = breakStarts[breakStarts.length - 1];
-  const lastBreakEnd = breakEnds[breakEnds.length - 1];
-
-  const isOnBreak =
-    Boolean(lastBreakStart) &&
-    (!lastBreakEnd ||
-      lastBreakStart.server_timestamp > lastBreakEnd.server_timestamp);
-
-  if (isOnBreak && lastBreakStart) {
-    return {
-      stage: "ON_BREAK",
-      allowedActions: ["BREAK_END"],
-      activeShift,
-      clockInLockReason: null,
-      breakStartedAt: lastBreakStart.server_timestamp,
-    };
-  }
-
   return {
-    stage: "WORKING",
-    allowedActions: ["BREAK_START", "CLOCK_OUT"],
+    stage: "COMPLETED",
+    allowedActions: [],
     activeShift,
     clockInLockReason: null,
     breakStartedAt: null,

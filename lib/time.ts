@@ -69,3 +69,37 @@ export function formatWibTimestamp(isoTimestamp: string): string {
 export function formatShortTime(timeStr: string): string {
   return timeStr.slice(0, 5);
 }
+
+export function formatLateDuration(
+  totalSeconds: number,
+  fallbackMinutes = 0
+): string {
+  const sec = Math.max(0, Math.round(totalSeconds));
+  if (sec === 0 && fallbackMinutes > 0) {
+    const h = Math.floor(fallbackMinutes / 60);
+    const m = fallbackMinutes % 60;
+    return h > 0 ? `${h} jam ${m} menit 0 detik` : `${m} menit 0 detik`;
+  }
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  const parts: string[] = [];
+  if (h > 0) parts.push(`${h} jam`);
+  if (m > 0 || h > 0) parts.push(`${m} menit`);
+  parts.push(`${s} detik`);
+  return parts.join(" ");
+}
+
+export function getLateSecondsFromRecord(
+  serverTimestamp: string,
+  onTimeDeadline?: string | null,
+  fallbackMinutes = 0
+): number {
+  if (onTimeDeadline) {
+    const wib = getWibParts(new Date(serverTimestamp));
+    const deadlineSec = timeToSeconds(onTimeDeadline);
+    const diff = wib.secondsSinceMidnight - deadlineSec;
+    if (diff > 0) return diff;
+  }
+  return Math.max(0, Math.round(fallbackMinutes * 60));
+}

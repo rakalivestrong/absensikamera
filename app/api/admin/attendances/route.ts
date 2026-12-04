@@ -18,7 +18,7 @@ export async function GET(request: NextRequest) {
     const supabase = getSupabaseAdmin();
     let query = supabase
       .from("attendances")
-      .select("*, employees(name, role), shifts(name)")
+      .select("*, employees(name, role), shifts(name, on_time_deadline)")
       .gte("attendance_date", start)
       .lte("attendance_date", end)
       .order("server_timestamp", { ascending: false })

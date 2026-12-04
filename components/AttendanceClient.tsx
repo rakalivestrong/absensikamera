@@ -10,24 +10,28 @@ import {
   Clock,
   Coffee,
   FileText,
-  LogOut,
   MapPin,
   RefreshCw,
   Send,
   ShieldAlert,
   Sparkles,
-  Utensils,
   X,
 } from "lucide-react";
 import {
   AttendanceType,
-  CLOSING_CHECKLIST_ITEMS,
   EvaluatedShift,
   LeaveType,
   ServerStatusResponse,
 } from "@/lib/types";
+import { evaluateShiftWindow } from "@/lib/attendance-logic";
 import { haversineDistanceMeters } from "@/lib/geo";
-import { formatShortTime, formatWibTimestamp, getWibParts } from "@/lib/time";
+import {
+  formatLateDuration,
+  formatShortTime,
+  formatWibTimestamp,
+  getLateSecondsFromRecord,
+  getWibParts,
+} from "@/lib/time";
 
 const TOKEN_STORAGE_KEY = "coffeeshop_employee_token";
 const DEVICE_STORAGE_KEY = "coffeeshop_device_id";
@@ -107,10 +111,6 @@ export default function AttendanceClient() {
   const [gps, setGps] = useState<GpsState | null>(null);
   const [gpsLoading, setGpsLoading] = useState<boolean>(true);
   const [gpsError, setGpsError] = useState<string>("");
-
-  // Closing checklist state
-  const [checkedItems, setCheckedItems] = useState<Record<string, boolean>>({});
-  const [showChecklistModal, setShowChecklistModal] = useState<boolean>(false);
 
   // Camera & capture modal
   const [activeAction, setActiveAction] = useState<AttendanceType | null>(null);
@@ -300,18 +300,30 @@ export default function AttendanceClient() {
     );
   }, [gps, distanceMeters, statusData]);
 
-  const openShifts = useMemo(() => {
+  const liveShifts = useMemo(() => {
     if (!statusData) return [];
-    return statusData.shifts.filter(
+    if (!serverClockParts) return statusData.shifts;
+    return statusData.shifts.map((s) =>
+      evaluateShiftWindow(s, serverClockParts.secondsSinceMidnight)
+    );
+  }, [statusData, serverClockParts]);
+
+  const openShifts = useMemo(() => {
+    return liveShifts.filter(
       (s) => s.window_state === "ON_TIME" || s.window_state === "LATE_ALLOWED"
     );
-  }, [statusData]);
+  }, [liveShifts]);
 
   const chosenShift: EvaluatedShift | null = useMemo(() => {
     if (!statusData) return null;
-    if (statusData.state.activeShift) return statusData.state.activeShift;
+    if (statusData.state.activeShift) {
+      return (
+        liveShifts.find((s) => s.id === statusData.state.activeShift?.id) ||
+        statusData.state.activeShift
+      );
+    }
     return openShifts.find((s) => s.id === selectedShiftId) || null;
-  }, [statusData, openShifts, selectedShiftId]);
+  }, [statusData, liveShifts, openShifts, selectedShiftId]);
 
   const isDifferentDevice = useMemo(() => {
     if (!statusData || !deviceId) return false;
@@ -427,19 +439,8 @@ export default function AttendanceClient() {
   );
 
   const handleActionButtonClick = (action: AttendanceType) => {
-    if (
-      action === "CLOCK_OUT" &&
-      statusData?.state.activeShift?.requires_closing_checklist
-    ) {
-      setShowChecklistModal(true);
-      return;
-    }
     openCameraForAction(action);
   };
-
-  const allChecklistChecked = useMemo(() => {
-    return CLOSING_CHECKLIST_ITEMS.every((item) => Boolean(checkedItems[item.key]));
-  }, [checkedItems]);
 
   const handleCapturePhoto = () => {
     const video = videoRef.current;
@@ -472,12 +473,15 @@ export default function AttendanceClient() {
       serverClockParts?.displayStr || statusData.serverWib.displayStr;
     const shiftName = chosenShift?.name || "-";
 
-    let statusPreview = "NORMAL";
+    let statusPreview = "TEPAT WAKTU";
     if (activeAction === "CLOCK_IN" && chosenShift) {
       statusPreview =
         chosenShift.window_state === "ON_TIME"
           ? "TEPAT WAKTU"
-          : `TERLAMBAT ${chosenShift.late_minutes} MENIT`;
+          : `TERLAMBAT ${formatLateDuration(
+              chosenShift.late_seconds,
+              chosenShift.late_minutes
+            )}`;
     }
 
     const lines: Array<{ text: string; color: string; bold?: boolean }> = [
@@ -579,19 +583,6 @@ export default function AttendanceClient() {
       formData.append("longitude", String(gps.longitude));
       formData.append("gps_accuracy", String(gps.accuracy));
       formData.append("device_id", deviceId);
-
-      if (
-        submittedAction === "CLOCK_OUT" &&
-        chosenShift?.requires_closing_checklist
-      ) {
-        const list = CLOSING_CHECKLIST_ITEMS.map((item) => ({
-          key: item.key,
-          label: item.label,
-          checked: Boolean(checkedItems[item.key]),
-        }));
-        formData.append("closing_checklist", JSON.stringify(list));
-      }
-
       formData.append("photo", capturedBlob, "selfie.jpg");
 
       const res = await fetch("/api/attendance", {
@@ -604,7 +595,6 @@ export default function AttendanceClient() {
       }
 
       handleCloseCamera();
-      setCheckedItems({});
       setSuccessMsg(
         `${ACTION_META[submittedAction].label} berhasil dicatat${
           data.waSent ? " & laporan terkirim ke WA Owner." : "."
@@ -844,12 +834,8 @@ export default function AttendanceClient() {
                 </h2>
                 <span className="text-xs font-semibold px-2.5 py-1 rounded-full bg-amber-100 text-[#4a2c18] shrink-0">
                   {statusData.state.stage === "NOT_CLOCKED_IN"
-                    ? "Belum Masuk"
-                    : statusData.state.stage === "WORKING"
-                      ? "Sedang Bekerja"
-                      : statusData.state.stage === "ON_BREAK"
-                        ? "Sedang Istirahat"
-                        : "Shift Selesai"}
+                    ? "Belum Absen Masuk"
+                    : "Sudah Absen Masuk"}
                 </span>
               </div>
 
@@ -881,18 +867,20 @@ export default function AttendanceClient() {
                                 className={`text-[11px] font-bold px-2 py-0.5 rounded-full shrink-0 ${
                                   shift.window_state === "ON_TIME"
                                     ? "bg-emerald-100 text-emerald-800"
-                                    : "bg-amber-100 text-amber-800"
+                                    : "bg-red-100 text-red-700"
                                 }`}
                               >
                                 {shift.window_state === "ON_TIME"
                                   ? "TEPAT WAKTU"
-                                  : `TELAT ${shift.late_minutes} MNT`}
+                                  : `TELAT ${formatLateDuration(
+                                      shift.late_seconds,
+                                      shift.late_minutes
+                                    )}`}
                               </span>
                             </div>
                             <p className="text-xs text-stone-500 mt-1">
-                              Buka {formatShortTime(shift.open_time)} • Tepat
-                              waktu s/d {formatShortTime(shift.on_time_deadline)}{" "}
-                              • Tutup {formatShortTime(shift.close_deadline)}
+                              Buka {formatShortTime(shift.open_time)} • Batas tepat
+                              waktu {formatShortTime(shift.on_time_deadline)}
                             </p>
                           </button>
                         );
@@ -911,10 +899,10 @@ export default function AttendanceClient() {
                 <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-4 text-center space-y-1">
                   <CheckCircle2 className="w-7 h-7 text-emerald-600 mx-auto" />
                   <p className="text-sm font-bold text-emerald-900">
-                    Absensi Hari Ini Selesai
+                    Absen Masuk Hari Ini Tercatat
                   </p>
                   <p className="text-xs text-emerald-700">
-                    Terima kasih atas kerja kerasnya hari ini!
+                    Terima kasih, selamat bekerja!
                   </p>
                 </div>
               )}
@@ -931,13 +919,7 @@ export default function AttendanceClient() {
                         onClick={() => handleActionButtonClick(action)}
                         className={`w-full py-3.5 px-4 rounded-xl font-bold text-sm flex items-center justify-center gap-2 shadow-sm transition-all disabled:opacity-45 disabled:cursor-not-allowed ${meta.colorClass}`}
                       >
-                        {action === "BREAK_START" || action === "BREAK_END" ? (
-                          <Utensils className="w-4 h-4 shrink-0" />
-                        ) : action === "CLOCK_OUT" ? (
-                          <LogOut className="w-4 h-4 shrink-0" />
-                        ) : (
-                          <Camera className="w-4 h-4 shrink-0" />
-                        )}
+                        <Camera className="w-4 h-4 shrink-0" />
                         {meta.label}
                       </button>
                     );
@@ -963,34 +945,48 @@ export default function AttendanceClient() {
                 </p>
               ) : (
                 <div className="space-y-2.5">
-                  {statusData.todayAttendances.map((item) => (
-                    <div
-                      key={item.id}
-                      className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-stone-50 border border-stone-200"
-                    >
-                      <div className="min-w-0">
-                        <p className="text-xs font-bold text-stone-900">
-                          {ACTION_META[item.attendance_type].label}
-                        </p>
-                        <p className="text-[11px] text-stone-500 truncate">
-                          {formatWibTimestamp(item.server_timestamp)} •{" "}
-                          {item.distance_meters} m
-                        </p>
-                      </div>
-                      <span
-                        className={`text-[10px] font-bold px-2 py-0.5 rounded-full shrink-0 ${
-                          item.status === "TERLAMBAT" ||
-                          item.status === "LEBIH_ISTIRAHAT"
-                            ? "bg-red-100 text-red-700"
-                            : "bg-emerald-100 text-emerald-700"
-                        }`}
+                  {statusData.todayAttendances.map((item) => {
+                    const shiftDeadline =
+                      item.shifts?.on_time_deadline ||
+                      statusData.shifts.find((s) => s.id === item.shift_id)
+                        ?.on_time_deadline;
+                    const lateSec = getLateSecondsFromRecord(
+                      item.server_timestamp,
+                      shiftDeadline,
+                      item.late_minutes
+                    );
+                    return (
+                      <div
+                        key={item.id}
+                        className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-stone-50 border border-stone-200"
                       >
-                        {item.status === "TERLAMBAT"
-                          ? `TELAT ${item.late_minutes}M`
-                          : item.status}
-                      </span>
-                    </div>
-                  ))}
+                        <div className="min-w-0">
+                          <p className="text-xs font-bold text-stone-900">
+                            {ACTION_META[item.attendance_type].label}
+                          </p>
+                          <p className="text-[11px] text-stone-500 truncate">
+                            {formatWibTimestamp(item.server_timestamp)} •{" "}
+                            {item.distance_meters} m
+                          </p>
+                        </div>
+                        <span
+                          className={`text-[10px] font-bold px-2 py-0.5 rounded-full shrink-0 text-right ${
+                            item.status === "TERLAMBAT" ||
+                            item.status === "LEBIH_ISTIRAHAT"
+                              ? "bg-red-100 text-red-700"
+                              : "bg-emerald-100 text-emerald-700"
+                          }`}
+                        >
+                          {item.status === "TERLAMBAT"
+                            ? `TERLAMBAT ${formatLateDuration(
+                                lateSec,
+                                item.late_minutes
+                              )}`
+                            : item.status}
+                        </span>
+                      </div>
+                    );
+                  })}
                 </div>
               )}
             </section>
@@ -1100,64 +1096,6 @@ export default function AttendanceClient() {
           </section>
         )}
       </div>
-
-      {/* Closing SOP Checklist Modal */}
-      {showChecklistModal && (
-        <div className="fixed inset-0 z-50 bg-black/60 flex items-end sm:items-center justify-center p-0 sm:p-4">
-          <div className="bg-white w-full max-w-md rounded-t-2xl sm:rounded-2xl p-5 pb-[max(1.25rem,env(safe-area-inset-bottom))] space-y-4 max-h-[90dvh] overflow-y-auto">
-            <div className="flex items-center justify-between">
-              <h3 className="text-base font-bold text-stone-900">
-                Checklist SOP Closing
-              </h3>
-              <button
-                type="button"
-                onClick={() => setShowChecklistModal(false)}
-                className="p-1.5 text-stone-500 hover:text-stone-800 rounded-lg"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-            <p className="text-xs text-stone-600">
-              Shift ini mewajibkan seluruh item closing diperiksa sebelum
-              mengambil foto absen pulang:
-            </p>
-            <div className="space-y-2.5">
-              {CLOSING_CHECKLIST_ITEMS.map((item) => (
-                <label
-                  key={item.key}
-                  className="flex items-start gap-3 p-3 rounded-xl border border-stone-200 bg-stone-50 cursor-pointer"
-                >
-                  <input
-                    type="checkbox"
-                    checked={Boolean(checkedItems[item.key])}
-                    onChange={(e) =>
-                      setCheckedItems((prev) => ({
-                        ...prev,
-                        [item.key]: e.target.checked,
-                      }))
-                    }
-                    className="mt-0.5 w-4 h-4 accent-[#4a2c18] shrink-0"
-                  />
-                  <span className="text-xs font-medium text-stone-800">
-                    {item.label}
-                  </span>
-                </label>
-              ))}
-            </div>
-            <button
-              type="button"
-              disabled={!allChecklistChecked}
-              onClick={() => {
-                setShowChecklistModal(false);
-                openCameraForAction("CLOCK_OUT");
-              }}
-              className="w-full py-3 rounded-xl bg-stone-900 text-white text-sm font-bold disabled:opacity-40"
-            >
-              Lanjut Ambil Foto Pulang
-            </button>
-          </div>
-        </div>
-      )}
 
       {/* Live Selfie Camera Modal */}
       {cameraOpen && activeAction && (

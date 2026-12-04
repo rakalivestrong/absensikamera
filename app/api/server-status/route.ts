@@ -65,7 +65,7 @@ export async function GET(request: NextRequest) {
 
     const { data: attendanceRows, error: attError } = await supabase
       .from("attendances")
-      .select("*")
+      .select("*, shifts(name, on_time_deadline)")
       .eq("employee_id", employee.id)
       .eq("attendance_date", wib.dateStr)
       .order("server_timestamp", { ascending: true });

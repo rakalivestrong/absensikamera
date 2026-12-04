@@ -29,9 +29,9 @@ export interface Shift {
   name: string;
   open_time: string;
   on_time_deadline: string;
-  close_deadline: string;
-  clock_out_time: string;
-  requires_closing_checklist: boolean;
+  close_deadline?: string;
+  clock_out_time?: string;
+  requires_closing_checklist?: boolean;
   is_active: boolean;
 }
 
@@ -69,7 +69,7 @@ export interface AttendanceRecord {
   is_different_device: boolean;
   closing_checklist: ClosingChecklistItem[] | null;
   employees?: { name: string; role: string } | null;
-  shifts?: { name: string } | null;
+  shifts?: { name: string; on_time_deadline?: string | null } | null;
 }
 
 export interface LeaveRequest {
@@ -87,6 +87,7 @@ export interface LeaveRequest {
 export interface EvaluatedShift extends Shift {
   window_state: "BEFORE_OPEN" | "ON_TIME" | "LATE_ALLOWED" | "CLOSED";
   late_minutes: number;
+  late_seconds: number;
 }
 
 export interface ServerStatusResponse {

@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getSupabaseAdmin } from "@/lib/supabase-admin";
-import { getWibParts } from "@/lib/time";
+import { formatLateDuration, getWibParts } from "@/lib/time";
 import { haversineDistanceMeters } from "@/lib/geo";
 import {
   computeAttendanceState,
@@ -11,18 +11,11 @@ import {
   AttendanceRecord,
   AttendanceStatus,
   AttendanceType,
-  CLOSING_CHECKLIST_ITEMS,
-  ClosingChecklistItem,
   Shift,
   StoreSettings,
 } from "@/lib/types";
 
-const VALID_TYPES: AttendanceType[] = [
-  "CLOCK_IN",
-  "BREAK_START",
-  "BREAK_END",
-  "CLOCK_OUT",
-];
+const VALID_TYPES: AttendanceType[] = ["CLOCK_IN"];
 
 const TYPE_LABELS: Record<AttendanceType, string> = {
   CLOCK_IN: "ABSEN MASUK",
@@ -44,12 +37,11 @@ export async function POST(request: NextRequest) {
     const longitude = Number(formData.get("longitude"));
     const gpsAccuracy = Number(formData.get("gps_accuracy"));
     const deviceId = String(formData.get("device_id") || "").trim();
-    const checklistRaw = formData.get("closing_checklist");
     const photo = formData.get("photo");
 
     if (!token || !VALID_TYPES.includes(attendanceType) || !deviceId) {
       return NextResponse.json(
-        { error: "Data absensi tidak lengkap." },
+        { error: "Hanya absen masuk yang tersedia atau data absensi tidak lengkap." },
         { status: 400 }
       );
     }
@@ -172,101 +164,33 @@ export async function POST(request: NextRequest) {
     }
 
     let resolvedShift = currentState.activeShift;
-    let status: AttendanceStatus = "NORMAL";
+    let status: AttendanceStatus = "TEPAT_WAKTU";
     let lateMinutes = 0;
-    let parsedChecklist: ClosingChecklistItem[] | null = null;
+    let lateSeconds = 0;
 
-    if (attendanceType === "CLOCK_IN") {
-      const openShifts = evaluatedShifts.filter(
-        (s) => s.window_state === "ON_TIME" || s.window_state === "LATE_ALLOWED"
+    const openShifts = evaluatedShifts.filter(
+      (s) => s.window_state === "ON_TIME" || s.window_state === "LATE_ALLOWED"
+    );
+
+    resolvedShift =
+      openShifts.find((s) => s.id === requestedShiftId) ||
+      (openShifts.length === 1 ? openShifts[0] : null);
+
+    if (!resolvedShift) {
+      return NextResponse.json(
+        { error: "Shift yang dipilih belum buka untuk absen masuk." },
+        { status: 400 }
       );
+    }
 
-      resolvedShift =
-        openShifts.find((s) => s.id === requestedShiftId) ||
-        (openShifts.length === 1 ? openShifts[0] : null);
-
-      if (!resolvedShift) {
-        return NextResponse.json(
-          { error: "Shift yang dipilih tidak sedang buka untuk absen masuk." },
-          { status: 400 }
-        );
-      }
-
-      if (resolvedShift.window_state === "ON_TIME") {
-        status = "TEPAT_WAKTU";
-        lateMinutes = 0;
-      } else {
-        status = "TERLAMBAT";
-        lateMinutes = resolvedShift.late_minutes;
-      }
-    } else if (attendanceType === "BREAK_END") {
-      if (currentState.breakStartedAt) {
-        const elapsedMs =
-          now.getTime() - new Date(currentState.breakStartedAt).getTime();
-        const elapsedMinutes = Math.floor(elapsedMs / 60000);
-        if (elapsedMinutes > store.max_break_minutes) {
-          status = "LEBIH_ISTIRAHAT";
-        } else {
-          status = "NORMAL";
-        }
-      }
-    } else if (attendanceType === "CLOCK_OUT") {
-      if (resolvedShift?.requires_closing_checklist) {
-        if (!checklistRaw || typeof checklistRaw !== "string") {
-          return NextResponse.json(
-            { error: "Checklist SOP closing wajib diisi lengkap." },
-            { status: 400 }
-          );
-        }
-        let rawList: unknown;
-        try {
-          rawList = JSON.parse(checklistRaw);
-        } catch {
-          return NextResponse.json(
-            { error: "Format checklist closing tidak valid." },
-            { status: 400 }
-          );
-        }
-
-        if (!Array.isArray(rawList)) {
-          return NextResponse.json(
-            { error: "Checklist SOP closing wajib berupa daftar." },
-            { status: 400 }
-          );
-        }
-
-        const checkedKeys = new Set(
-          rawList
-            .filter(
-              (item): item is { key: string; checked: boolean } =>
-                typeof item === "object" &&
-                item !== null &&
-                "key" in item &&
-                "checked" in item &&
-                Boolean((item as { checked: unknown }).checked)
-            )
-            .map((item) => String(item.key))
-        );
-
-        const allChecked = CLOSING_CHECKLIST_ITEMS.every((reqItem) =>
-          checkedKeys.has(reqItem.key)
-        );
-        if (!allChecked) {
-          return NextResponse.json(
-            {
-              error:
-                "Semua item SOP closing wajib dicentang sebelum absen pulang.",
-            },
-            { status: 400 }
-          );
-        }
-
-        parsedChecklist = CLOSING_CHECKLIST_ITEMS.map((item) => ({
-          key: item.key,
-          label: item.label,
-          checked: true,
-        }));
-      }
+    if (resolvedShift.window_state === "ON_TIME") {
+      status = "TEPAT_WAKTU";
+      lateMinutes = 0;
+      lateSeconds = 0;
+    } else {
+      status = "TERLAMBAT";
+      lateMinutes = resolvedShift.late_minutes;
+      lateSeconds = resolvedShift.late_seconds;
     }
 
     // Device fingerprinting
@@ -319,7 +243,7 @@ export async function POST(request: NextRequest) {
         photo_url: photoUrl,
         device_id: deviceId,
         is_different_device: isDifferentDevice,
-        closing_checklist: parsedChecklist,
+        closing_checklist: null,
       })
       .select("*")
       .single();
@@ -330,11 +254,7 @@ export async function POST(request: NextRequest) {
     const statusText =
       status === "TEPAT_WAKTU"
         ? "TEPAT WAKTU"
-        : status === "TERLAMBAT"
-          ? `TERLAMBAT ${lateMinutes} MENIT`
-          : status === "LEBIH_ISTIRAHAT"
-            ? "LEBIH ISTIRAHAT"
-            : "NORMAL";
+        : `TERLAMBAT ${formatLateDuration(lateSeconds, lateMinutes)}`;
 
     const deviceText = isDifferentDevice
       ? "⚠️ PERINGATAN: PERANGKAT BERBEDA"
@@ -351,13 +271,6 @@ export async function POST(request: NextRequest) {
       `Jarak: ${distanceMeters} meter (akurasi ${Math.round(gpsAccuracy)} m)`,
       `Perangkat: ${deviceText}`,
     ];
-
-    if (parsedChecklist && parsedChecklist.length > 0) {
-      lines.push("", "*Checklist Closing:*");
-      for (const item of parsedChecklist) {
-        lines.push(`✅ ${item.label}`);
-      }
-    }
 
     const waResult = await sendWhatsAppToOwner({
       message: lines.join("\n"),

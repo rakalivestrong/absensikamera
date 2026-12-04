@@ -1,6 +1,12 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getSupabaseAdmin } from "@/lib/supabase-admin";
-import { formatShortTime, getWibParts, timeToMinutes } from "@/lib/time";
+import {
+  formatLateDuration,
+  formatShortTime,
+  getLateSecondsFromRecord,
+  getWibParts,
+  timeToMinutes,
+} from "@/lib/time";
 import { sendWhatsAppToOwner } from "@/lib/whatsapp";
 import { Shift, StoreSettings } from "@/lib/types";
 
@@ -100,7 +106,7 @@ export async function GET(request: NextRequest) {
     // daily-digest
     const { data: rows, error: attErr } = await supabase
       .from("attendances")
-      .select("*, employees(name, role), shifts(name)")
+      .select("*, employees(name, role), shifts(name, on_time_deadline)")
       .eq("attendance_date", wib.dateStr)
       .order("server_timestamp", { ascending: true });
 
@@ -111,13 +117,13 @@ export async function GET(request: NextRequest) {
       attendance_type: string;
       status: string;
       late_minutes: number;
+      server_timestamp: string;
       employees: { name: string; role: string } | null;
-      shifts: { name: string } | null;
+      shifts: { name: string; on_time_deadline?: string | null } | null;
     }
 
     const records = (rows || []) as DigestRow[];
     const clockedInMap = new Map<string, DigestRow>();
-    const clockedOutIds = new Set<string>();
     const lateList: string[] = [];
 
     for (const r of records) {
@@ -125,19 +131,13 @@ export async function GET(request: NextRequest) {
       if (r.attendance_type === "CLOCK_IN") {
         clockedInMap.set(r.employee_id, r);
         if (r.status === "TERLAMBAT") {
-          lateList.push(`- ${empLabel}: terlambat ${r.late_minutes} menit`);
+          const lateSec = getLateSecondsFromRecord(
+            r.server_timestamp,
+            r.shifts?.on_time_deadline,
+            r.late_minutes
+          );
+          lateList.push(`- ${empLabel}: terlambat ${formatLateDuration(lateSec, r.late_minutes)}`);
         }
-      } else if (r.attendance_type === "CLOCK_OUT") {
-        clockedOutIds.add(r.employee_id);
-      }
-    }
-
-    const notClockedOut: string[] = [];
-    for (const [empId, r] of clockedInMap.entries()) {
-      if (!clockedOutIds.has(empId)) {
-        notClockedOut.push(
-          `- ${r.employees?.name || "Unknown"} (${r.shifts?.name || "-"})`
-        );
       }
     }
 
@@ -149,9 +149,6 @@ export async function GET(request: NextRequest) {
       "",
       `*Terlambat (${lateList.length}):*`,
       lateList.length > 0 ? lateList.join("\n") : "- Tidak ada",
-      "",
-      `*Sudah Masuk, Belum Pulang (${notClockedOut.length}):*`,
-      notClockedOut.length > 0 ? notClockedOut.join("\n") : "- Semua sudah pulang",
     ];
 
     const waResult = await sendWhatsAppToOwner({
@@ -163,7 +160,6 @@ export async function GET(request: NextRequest) {
       ok: true,
       totalPresent: clockedInMap.size,
       lateCount: lateList.length,
-      pendingClockOutCount: notClockedOut.length,
       waSent: waResult.ok,
     });
   } catch (err) {
