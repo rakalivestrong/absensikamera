@@ -14,7 +14,7 @@ export default function HomePage() {
   useEffect(() => {
     const savedToken = localStorage.getItem(TOKEN_STORAGE_KEY);
     if (savedToken && savedToken.trim()) {
-      router.replace(`/absen?token=${encodeURIComponent(savedToken.trim())}`);
+      router.replace("/absen");
       return;
     }
     const timer = setTimeout(() => setChecking(false), 0);

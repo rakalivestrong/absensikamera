@@ -98,6 +98,7 @@ export default function AdminDashboard() {
   const [previewPhoto, setPreviewPhoto] = useState<AttendanceRecord | null>(
     null
   );
+  const [photoLoadError, setPhotoLoadError] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -120,27 +121,47 @@ export default function AdminDashboard() {
     }, 6000);
   }, []);
 
+  const handleUnauthorized = useCallback(() => {
+    setAuthenticated(false);
+    setPreviewPhoto(null);
+    setEditingEmp(null);
+    setPhotoLoadError(false);
+    setBannerMsg(null);
+    setLoginError("Sesi admin telah berakhir. Silakan masuk kembali.");
+  }, []);
+
   useEffect(() => {
     fetch("/api/admin/login", { cache: "no-store" })
       .then((r) => r.json())
       .then((d) => {
         setAuthenticated(Boolean(d.authenticated));
       })
+      .catch(() => {
+        setAuthenticated(false);
+      })
       .finally(() => setAuthChecked(true));
   }, []);
 
   const loadSettings = useCallback(async () => {
     const res = await fetch("/api/admin/settings", { cache: "no-store" });
+    if (res.status === 401) {
+      handleUnauthorized();
+      return;
+    }
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       showNotice("err", data.error || "Gagal memuat pengaturan toko.");
       return;
     }
     if (data.settings) setSettings(data.settings);
-  }, [showNotice]);
+  }, [showNotice, handleUnauthorized]);
 
   const loadEmployees = useCallback(async () => {
     const res = await fetch("/api/admin/employees", { cache: "no-store" });
+    if (res.status === 401) {
+      handleUnauthorized();
+      return;
+    }
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       showNotice("err", data.error || "Gagal memuat data karyawan.");
@@ -163,17 +184,21 @@ export default function AdminDashboard() {
       })
     );
     setQrDataUrls(Object.fromEntries(entries));
-  }, [showNotice]);
+  }, [showNotice, handleUnauthorized]);
 
   const loadShifts = useCallback(async () => {
     const res = await fetch("/api/admin/shifts", { cache: "no-store" });
+    if (res.status === 401) {
+      handleUnauthorized();
+      return;
+    }
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       showNotice("err", data.error || "Gagal memuat jadwal shift.");
       return;
     }
     setShifts(data.shifts || []);
-  }, [showNotice]);
+  }, [showNotice, handleUnauthorized]);
 
   const loadAttendances = useCallback(async () => {
     if (!logStart || !logEnd) return;
@@ -185,13 +210,17 @@ export default function AdminDashboard() {
     const res = await fetch(`/api/admin/attendances?${params.toString()}`, {
       cache: "no-store",
     });
+    if (res.status === 401) {
+      handleUnauthorized();
+      return;
+    }
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       showNotice("err", data.error || "Gagal memuat log absensi.");
       return;
     }
     setAttendances(data.attendances || []);
-  }, [logStart, logEnd, logEmpId, showNotice]);
+  }, [logStart, logEnd, logEmpId, showNotice, handleUnauthorized]);
 
   useEffect(() => {
     if (!authenticated) return;
@@ -225,12 +254,28 @@ export default function AdminDashboard() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ password }),
       });
-      const data = await res.json();
-      if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 429) {
+        const retryAfter = res.headers.get("Retry-After");
+        const retryHint =
+          retryAfter && /^\d+$/.test(retryAfter)
+            ? ` Coba lagi dalam ${Math.max(1, Math.ceil(Number(retryAfter) / 60))} menit.`
+            : "";
+        setLoginError(
+          data.error ||
+            `Terlalu banyak percobaan login.${retryHint || " Silakan coba lagi nanti."}`
+        );
+      } else if (res.status === 503) {
+        setLoginError(
+          data.error ||
+            "Konfigurasi autentikasi server belum lengkap. Hubungi administrator."
+        );
+      } else if (!res.ok) {
         setLoginError(data.error || "Login gagal.");
       } else {
         setAuthenticated(true);
         setPassword("");
+        setLoginError("");
       }
     } catch {
       setLoginError("Kesalahan jaringan.");
@@ -240,8 +285,15 @@ export default function AdminDashboard() {
   };
 
   const handleLogout = async () => {
-    await fetch("/api/admin/login", { method: "DELETE" });
-    setAuthenticated(false);
+    try {
+      await fetch("/api/admin/login", { method: "DELETE" });
+    } finally {
+      setAuthenticated(false);
+      setLoginError("");
+      setPreviewPhoto(null);
+      setEditingEmp(null);
+      setPhotoLoadError(false);
+    }
   };
 
   const handleUseCurrentGps = () => {
@@ -282,8 +334,12 @@ export default function AdminDashboard() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(settings),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error);
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || "Gagal menyimpan pengaturan.");
       setSettings(data.settings);
       showNotice("ok", "Pengaturan toko berhasil disimpan.");
     } catch (err) {
@@ -307,8 +363,12 @@ export default function AdminDashboard() {
           role: newEmpRole,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error);
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || "Gagal menambah karyawan.");
       setNewEmpName("");
       await loadEmployees();
       showNotice("ok", "Karyawan baru ditambahkan beserta QR permanen.");
@@ -329,8 +389,12 @@ export default function AdminDashboard() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(editingEmp),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error);
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || "Gagal memperbarui karyawan.");
       setEditingEmp(null);
       await loadEmployees();
       showNotice("ok", "Data karyawan diperbarui.");
@@ -359,8 +423,12 @@ export default function AdminDashboard() {
           action: "reset_token_and_device",
         }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error);
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || "Gagal reset.");
       await loadEmployees();
       showNotice(
         "ok",
@@ -378,6 +446,10 @@ export default function AdminDashboard() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ id: emp.id, is_active: !emp.is_active }),
       });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
       if (!res.ok) {
         const data = await res.json().catch(() => ({}));
         throw new Error(data.error || "Gagal mengubah status karyawan.");
@@ -403,6 +475,10 @@ export default function AdminDashboard() {
       const res = await fetch(`/api/admin/employees?id=${emp.id}`, {
         method: "DELETE",
       });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
       if (!res.ok) {
         const data = await res.json().catch(() => ({}));
         throw new Error(data.error || "Gagal menghapus karyawan.");
@@ -462,8 +538,12 @@ export default function AdminDashboard() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error);
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || "Gagal menyimpan shift.");
       setEditingShiftId(null);
       setShiftForm({
         name: "",
@@ -487,6 +567,10 @@ export default function AdminDashboard() {
       const res = await fetch(`/api/admin/shifts?id=${id}`, {
         method: "DELETE",
       });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
       if (!res.ok) {
         const data = await res.json().catch(() => ({}));
         throw new Error(data.error || "Gagal menghapus shift.");
@@ -528,7 +612,10 @@ export default function AdminDashboard() {
           </div>
 
           {loginError && (
-            <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700 font-medium">
+            <div
+              role="alert"
+              className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700 font-medium"
+            >
               {loginError}
             </div>
           )}
@@ -1252,7 +1339,10 @@ export default function AdminDashboard() {
 
                       <button
                         type="button"
-                        onClick={() => setPreviewPhoto(a)}
+                        onClick={() => {
+                          setPhotoLoadError(false);
+                          setPreviewPhoto(a);
+                        }}
                         className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-amber-50 hover:bg-amber-100 text-[#4a2c18] font-semibold"
                       >
                         <Eye className="w-3.5 h-3.5" />
@@ -1350,7 +1440,10 @@ export default function AdminDashboard() {
                           <td className="p-3">
                             <button
                               type="button"
-                              onClick={() => setPreviewPhoto(a)}
+                              onClick={() => {
+                                setPhotoLoadError(false);
+                                setPreviewPhoto(a);
+                              }}
                               className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-amber-50 hover:bg-amber-100 text-[#4a2c18] font-semibold"
                             >
                               <Eye className="w-3.5 h-3.5" />
@@ -1386,18 +1479,50 @@ export default function AdminDashboard() {
               </div>
               <button
                 type="button"
-                onClick={() => setPreviewPhoto(null)}
+                onClick={() => {
+                  setPreviewPhoto(null);
+                  setPhotoLoadError(false);
+                }}
+                aria-label="Tutup preview foto"
                 className="p-1.5 rounded-lg bg-stone-100 text-stone-600 shrink-0"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
-            <div className="bg-black flex justify-center min-h-0 flex-1 overflow-auto">
-              <img
-                src={previewPhoto.photo_url}
-                alt="Bukti Selfie Absensi"
-                className="max-w-full h-auto object-contain"
-              />
+            <div className="bg-black flex justify-center items-center min-h-[220px] flex-1 overflow-auto">
+              {photoLoadError ? (
+                <div className="p-6 text-center text-stone-200 space-y-3">
+                  <p className="text-xs font-medium">
+                    Foto gagal dimuat. Sesi admin mungkin telah berakhir atau
+                    file foto tidak tersedia.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setPhotoLoadError(false)}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-stone-950 text-xs font-bold"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    Coba Muat Ulang
+                  </button>
+                </div>
+              ) : (
+                <img
+                  src={previewPhoto.photo_url}
+                  alt="Bukti Selfie Absensi"
+                  onError={() => {
+                    setPhotoLoadError(true);
+                    fetch("/api/admin/login", { cache: "no-store" })
+                      .then((r) => r.json())
+                      .then((d) => {
+                        if (!d.authenticated) {
+                          handleUnauthorized();
+                        }
+                      })
+                      .catch(() => {});
+                  }}
+                  className="max-w-full h-auto object-contain"
+                />
+              )}
             </div>
           </div>
         </div>

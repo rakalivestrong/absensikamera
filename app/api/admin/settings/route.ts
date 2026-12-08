@@ -1,11 +1,23 @@
 import { NextRequest, NextResponse } from "next/server";
-import { isAdminAuthenticated } from "@/lib/admin-auth";
+import { isAdminAuthenticated, verifySameOrigin } from "@/lib/admin-auth";
 import { getSupabaseAdmin } from "@/lib/supabase-admin";
 import { normalizePhoneNumber } from "@/lib/whatsapp";
+import {
+  isValidLat,
+  isValidLng,
+  isValidStringLength,
+  isValidUuid,
+  parseFiniteNumber,
+} from "@/lib/validation";
+
+const NO_STORE_HEADERS = { "Cache-Control": "no-store" };
 
 export async function GET() {
   if (!(await isAdminAuthenticated())) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    return NextResponse.json(
+      { error: "Unauthorized" },
+      { status: 401, headers: NO_STORE_HEADERS }
+    );
   }
 
   try {
@@ -16,42 +28,104 @@ export async function GET() {
       .limit(1)
       .maybeSingle();
     if (error) throw error;
-    return NextResponse.json({ settings: data });
+    return NextResponse.json({ settings: data }, { headers: NO_STORE_HEADERS });
   } catch (err) {
-    const msg = err instanceof Error ? err.message : "Gagal memuat pengaturan.";
-    return NextResponse.json({ error: msg }, { status: 500 });
+    console.error("[GET /api/admin/settings]", err);
+    return NextResponse.json(
+      { error: "Gagal memuat pengaturan." },
+      { status: 500, headers: NO_STORE_HEADERS }
+    );
   }
 }
 
 export async function PUT(request: NextRequest) {
   if (!(await isAdminAuthenticated())) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    return NextResponse.json(
+      { error: "Unauthorized" },
+      { status: 401, headers: NO_STORE_HEADERS }
+    );
+  }
+
+  if (!verifySameOrigin(request)) {
+    return NextResponse.json(
+      { error: "Permintaan ditolak." },
+      { status: 403, headers: NO_STORE_HEADERS }
+    );
   }
 
   try {
-    const body = (await request.json()) as {
-      id?: string;
-      store_name: string;
-      latitude: number;
-      longitude: number;
-      max_radius_meters: number;
-      owner_wa_number: string;
-      max_break_minutes: number;
+    let body: {
+      id?: unknown;
+      store_name?: unknown;
+      latitude?: unknown;
+      longitude?: unknown;
+      max_radius_meters?: unknown;
+      owner_wa_number?: unknown;
+      max_break_minutes?: unknown;
     };
-
-    const storeName = (body.store_name || "").trim();
-    const latitude = Number(body.latitude);
-    const longitude = Number(body.longitude);
-    const maxRadius = Math.max(10, Math.round(Number(body.max_radius_meters)));
-    const maxBreak = Math.max(5, Math.round(Number(body.max_break_minutes)));
-    const ownerWa = normalizePhoneNumber(body.owner_wa_number || "");
-
-    if (!storeName || !Number.isFinite(latitude) || !Number.isFinite(longitude)) {
+    try {
+      body = (await request.json()) as typeof body;
+    } catch {
       return NextResponse.json(
-        { error: "Nama toko dan koordinat GPS wajib valid." },
-        { status: 400 }
+        { error: "Format permintaan tidak valid." },
+        { status: 400, headers: NO_STORE_HEADERS }
       );
     }
+
+    const id = typeof body.id === "string" ? body.id.trim() : "";
+    if (id && !isValidUuid(id)) {
+      return NextResponse.json(
+        { error: "ID pengaturan tidak valid." },
+        { status: 400, headers: NO_STORE_HEADERS }
+      );
+    }
+
+    const storeName =
+      typeof body.store_name === "string" ? body.store_name.trim() : "";
+    const latitude = parseFiniteNumber(body.latitude);
+    const longitude = parseFiniteNumber(body.longitude);
+    const rawRadius = parseFiniteNumber(body.max_radius_meters);
+    const rawBreak = parseFiniteNumber(body.max_break_minutes);
+    const rawOwnerWa =
+      typeof body.owner_wa_number === "string" ? body.owner_wa_number : "";
+    const ownerWa = normalizePhoneNumber(rawOwnerWa);
+
+    if (
+      !isValidStringLength(storeName, 1, 100) ||
+      latitude === null ||
+      longitude === null ||
+      !isValidLat(latitude) ||
+      !isValidLng(longitude)
+    ) {
+      return NextResponse.json(
+        { error: "Nama toko (1–100 karakter) dan koordinat GPS wajib valid." },
+        { status: 400, headers: NO_STORE_HEADERS }
+      );
+    }
+
+    if (rawRadius === null || rawRadius < 10 || rawRadius > 5000) {
+      return NextResponse.json(
+        { error: "Radius maksimal harus antara 10 hingga 5000 meter." },
+        { status: 400, headers: NO_STORE_HEADERS }
+      );
+    }
+
+    if (rawBreak === null || rawBreak < 5 || rawBreak > 240) {
+      return NextResponse.json(
+        { error: "Batas istirahat harus antara 5 hingga 240 menit." },
+        { status: 400, headers: NO_STORE_HEADERS }
+      );
+    }
+
+    if (ownerWa && !/^\d{10,15}$/.test(ownerWa)) {
+      return NextResponse.json(
+        { error: "Nomor WhatsApp Owner harus terdiri dari 10–15 digit angka." },
+        { status: 400, headers: NO_STORE_HEADERS }
+      );
+    }
+
+    const maxRadius = Math.round(rawRadius);
+    const maxBreak = Math.round(rawBreak);
 
     const supabase = getSupabaseAdmin();
     const payload = {
@@ -64,15 +138,15 @@ export async function PUT(request: NextRequest) {
       updated_at: new Date().toISOString(),
     };
 
-    if (body.id) {
+    if (id) {
       const { data, error } = await supabase
         .from("store_settings")
         .update(payload)
-        .eq("id", body.id)
+        .eq("id", id)
         .select("*")
         .single();
       if (error) throw error;
-      return NextResponse.json({ settings: data });
+      return NextResponse.json({ settings: data }, { headers: NO_STORE_HEADERS });
     }
 
     const { data, error } = await supabase
@@ -81,10 +155,12 @@ export async function PUT(request: NextRequest) {
       .select("*")
       .single();
     if (error) throw error;
-    return NextResponse.json({ settings: data });
+    return NextResponse.json({ settings: data }, { headers: NO_STORE_HEADERS });
   } catch (err) {
-    const msg =
-      err instanceof Error ? err.message : "Gagal menyimpan pengaturan.";
-    return NextResponse.json({ error: msg }, { status: 500 });
+    console.error("[PUT /api/admin/settings]", err);
+    return NextResponse.json(
+      { error: "Gagal menyimpan pengaturan." },
+      { status: 500, headers: NO_STORE_HEADERS }
+    );
   }
 }

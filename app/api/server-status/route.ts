@@ -5,20 +5,50 @@ import {
   computeAttendanceState,
   evaluateShiftWindow,
 } from "@/lib/attendance-logic";
+import { checkRateLimit, getClientIp } from "@/lib/rate-limit";
+import { isValidToken } from "@/lib/validation";
 import {
   AttendanceRecord,
-  LeaveRequest,
+  PublicLeaveRequest,
   ServerStatusResponse,
   Shift,
   StoreSettings,
 } from "@/lib/types";
 
+const NO_STORE_HEADERS = { "Cache-Control": "no-store" };
+
 export async function GET(request: NextRequest) {
-  const token = request.nextUrl.searchParams.get("token")?.trim();
+  const ip = getClientIp(request);
+  const rateLimit = await checkRateLimit(`rl:status:${ip}`, 60, 60);
+  if (!rateLimit.allowed) {
+    return NextResponse.json(
+      { error: "Terlalu banyak permintaan. Coba lagi sebentar lagi." },
+      {
+        status: 429,
+        headers: {
+          ...NO_STORE_HEADERS,
+          "Retry-After": String(rateLimit.retryAfterSeconds),
+        },
+      }
+    );
+  }
+
+  const headerToken = request.headers.get("x-employee-token")?.trim();
+  const queryToken = request.nextUrl.searchParams.get("token")?.trim();
+  const token = headerToken || queryToken || "";
+  const deviceId = request.headers.get("x-device-id")?.trim() || "";
+
   if (!token) {
     return NextResponse.json(
       { error: "Token akses karyawan wajib disertakan." },
-      { status: 400 }
+      { status: 400, headers: NO_STORE_HEADERS }
+    );
+  }
+
+  if (!isValidToken(token)) {
+    return NextResponse.json(
+      { error: "Link / QR karyawan tidak valid atau sudah dinonaktifkan." },
+      { status: 404, headers: NO_STORE_HEADERS }
     );
   }
 
@@ -35,7 +65,7 @@ export async function GET(request: NextRequest) {
     if (!employee || !employee.is_active) {
       return NextResponse.json(
         { error: "Link / QR karyawan tidak valid atau sudah dinonaktifkan." },
-        { status: 404 }
+        { status: 404, headers: NO_STORE_HEADERS }
       );
     }
 
@@ -49,7 +79,7 @@ export async function GET(request: NextRequest) {
     if (!storeRow) {
       return NextResponse.json(
         { error: "Pengaturan toko belum dibuat di database." },
-        { status: 500 }
+        { status: 500, headers: NO_STORE_HEADERS }
       );
     }
 
@@ -74,7 +104,9 @@ export async function GET(request: NextRequest) {
 
     const { data: leaveRows, error: leaveError } = await supabase
       .from("leave_requests")
-      .select("*")
+      .select(
+        "id, employee_id, type, date, reason, attachment_url, status, created_at"
+      )
       .eq("employee_id", employee.id)
       .order("created_at", { ascending: false })
       .limit(5);
@@ -85,8 +117,21 @@ export async function GET(request: NextRequest) {
     const evaluatedShifts = shifts.map((s) =>
       evaluateShiftWindow(s, wib.secondsSinceMidnight)
     );
-    const todayAttendances = (attendanceRows || []) as AttendanceRecord[];
+    const todayAttendances = ((attendanceRows || []) as AttendanceRecord[]).map(
+      (row) => ({
+        ...row,
+        photo_url: "",
+        device_id: "",
+      })
+    );
     const state = computeAttendanceState(evaluatedShifts, todayAttendances);
+
+    const hasRegisteredDevice = Boolean(employee.registered_device_id);
+    const isDifferentDevice = Boolean(
+      employee.registered_device_id &&
+        deviceId &&
+        employee.registered_device_id !== deviceId
+    );
 
     const store = storeRow as StoreSettings;
     const response: ServerStatusResponse = {
@@ -94,7 +139,8 @@ export async function GET(request: NextRequest) {
         id: employee.id,
         name: employee.name,
         role: employee.role,
-        registered_device_id: employee.registered_device_id,
+        has_registered_device: hasRegisteredDevice,
+        is_different_device: isDifferentDevice,
       },
       store: {
         id: store.id,
@@ -115,15 +161,17 @@ export async function GET(request: NextRequest) {
       shifts: evaluatedShifts,
       todayAttendances,
       state,
-      recentLeaves: (leaveRows || []) as LeaveRequest[],
+      recentLeaves: (leaveRows || []) as PublicLeaveRequest[],
     };
 
     return NextResponse.json(response, {
-      headers: { "Cache-Control": "no-store" },
+      headers: NO_STORE_HEADERS,
     });
   } catch (err) {
-    const message =
-      err instanceof Error ? err.message : "Gagal memuat status server.";
-    return NextResponse.json({ error: message }, { status: 500 });
+    console.error("[GET /api/server-status]", err);
+    return NextResponse.json(
+      { error: "Gagal memuat status server." },
+      { status: 500, headers: NO_STORE_HEADERS }
+    );
   }
 }

@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getSupabaseAdmin } from "@/lib/supabase-admin";
+import { timingSafeStringEqual } from "@/lib/admin-auth";
 import {
   formatLateDuration,
   formatShortTime,
@@ -10,27 +11,42 @@ import {
 import { sendWhatsAppToOwner } from "@/lib/whatsapp";
 import { Shift, StoreSettings } from "@/lib/types";
 
+const NO_STORE_HEADERS = { "Cache-Control": "no-store" };
+
 function isAuthorized(request: NextRequest): boolean {
-  const secret = process.env.CRON_SECRET;
+  const secret = (process.env.CRON_SECRET || "").trim();
   if (!secret) return false;
-  const querySecret = request.nextUrl.searchParams.get("secret");
+  if (
+    process.env.NODE_ENV === "production" &&
+    secret === "replace-with-random-secret"
+  ) {
+    return false;
+  }
+
   const authHeader = request.headers.get("authorization");
-  const bearer = authHeader?.startsWith("Bearer ")
-    ? authHeader.slice(7).trim()
-    : null;
-  return querySecret === secret || bearer === secret;
+  if (!authHeader || !authHeader.startsWith("Bearer ")) {
+    return false;
+  }
+
+  const bearer = authHeader.slice(7).trim();
+  if (!bearer) return false;
+
+  return timingSafeStringEqual(bearer, secret);
 }
 
 export async function GET(request: NextRequest) {
   if (!isAuthorized(request)) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    return NextResponse.json(
+      { error: "Unauthorized" },
+      { status: 401, headers: NO_STORE_HEADERS }
+    );
   }
 
   const mode = request.nextUrl.searchParams.get("mode");
   if (mode !== "opening-alert" && mode !== "daily-digest") {
     return NextResponse.json(
       { error: "Parameter mode harus opening-alert atau daily-digest." },
-      { status: 400 }
+      { status: 400, headers: NO_STORE_HEADERS }
     );
   }
 
@@ -57,11 +73,14 @@ export async function GET(request: NextRequest) {
       const shifts = (shiftRows || []) as Shift[];
       const morningShift = shifts[0];
       if (!morningShift) {
-        return NextResponse.json({
-          ok: true,
-          sent: false,
-          reason: "Tidak ada shift aktif",
-        });
+        return NextResponse.json(
+          {
+            ok: true,
+            sent: false,
+            reason: "Tidak ada shift aktif",
+          },
+          { headers: NO_STORE_HEADERS }
+        );
       }
 
       const openMin = timeToMinutes(morningShift.open_time);
@@ -89,18 +108,24 @@ export async function GET(request: NextRequest) {
           message,
           targetPhone: store?.owner_wa_number,
         });
-        return NextResponse.json({
-          ok: true,
-          alertTriggered: true,
-          waSent: waResult.ok,
-        });
+        return NextResponse.json(
+          {
+            ok: true,
+            alertTriggered: true,
+            waSent: waResult.ok,
+          },
+          { headers: NO_STORE_HEADERS }
+        );
       }
 
-      return NextResponse.json({
-        ok: true,
-        alertTriggered: false,
-        clockInCount: count ?? 0,
-      });
+      return NextResponse.json(
+        {
+          ok: true,
+          alertTriggered: false,
+          clockInCount: count ?? 0,
+        },
+        { headers: NO_STORE_HEADERS }
+      );
     }
 
     // daily-digest
@@ -136,7 +161,9 @@ export async function GET(request: NextRequest) {
             r.shifts?.on_time_deadline,
             r.late_minutes
           );
-          lateList.push(`- ${empLabel}: terlambat ${formatLateDuration(lateSec, r.late_minutes)}`);
+          lateList.push(
+            `- ${empLabel}: terlambat ${formatLateDuration(lateSec, r.late_minutes)}`
+          );
         }
       }
     }
@@ -156,14 +183,20 @@ export async function GET(request: NextRequest) {
       targetPhone: store?.owner_wa_number,
     });
 
-    return NextResponse.json({
-      ok: true,
-      totalPresent: clockedInMap.size,
-      lateCount: lateList.length,
-      waSent: waResult.ok,
-    });
+    return NextResponse.json(
+      {
+        ok: true,
+        totalPresent: clockedInMap.size,
+        lateCount: lateList.length,
+        waSent: waResult.ok,
+      },
+      { headers: NO_STORE_HEADERS }
+    );
   } catch (err) {
-    const message = err instanceof Error ? err.message : "Cron error";
-    return NextResponse.json({ error: message }, { status: 500 });
+    console.error("[GET /api/cron/daily-check]", err);
+    return NextResponse.json(
+      { error: "Gagal menjalankan pemeriksaan harian." },
+      { status: 500, headers: NO_STORE_HEADERS }
+    );
   }
 }

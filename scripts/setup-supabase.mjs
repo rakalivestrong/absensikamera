@@ -38,26 +38,39 @@ const supabase = createClient(supabaseUrl, serviceRoleKey, {
 
 async function ensureBucket() {
   const bucketName = "attendance-photos";
+  const bucketOptions = {
+    public: false,
+    fileSizeLimit: 2 * 1024 * 1024,
+    allowedMimeTypes: ["image/jpeg", "image/png", "image/webp"],
+  };
+
   const { data: buckets, error: listError } = await supabase.storage.listBuckets();
   if (listError) throw listError;
 
   const existing = buckets.find((b) => b.name === bucketName);
   if (!existing) {
-    const { error: createError } = await supabase.storage.createBucket(bucketName, {
-      public: true,
-      fileSizeLimit: 5 * 1024 * 1024,
-      allowedMimeTypes: ["image/jpeg", "image/png", "image/webp"],
-    });
+    const { error: createError } = await supabase.storage.createBucket(
+      bucketName,
+      bucketOptions
+    );
     if (createError) throw createError;
-    console.log(`Created public storage bucket: ${bucketName}`);
+    console.log(`Created private storage bucket: ${bucketName}`);
   } else {
-    if (!existing.public) {
-      const { error: updateError } = await supabase.storage.updateBucket(bucketName, {
-        public: true,
-      });
+    if (existing.public) {
+      const { error: updateError } = await supabase.storage.updateBucket(
+        bucketName,
+        bucketOptions
+      );
       if (updateError) throw updateError;
+      console.log(`Updated storage bucket to private: ${bucketName}`);
+    } else {
+      const { error: updateError } = await supabase.storage.updateBucket(
+        bucketName,
+        bucketOptions
+      );
+      if (updateError) throw updateError;
+      console.log(`Private storage bucket ready: ${bucketName}`);
     }
-    console.log(`Storage bucket ready: ${bucketName}`);
   }
 }
 

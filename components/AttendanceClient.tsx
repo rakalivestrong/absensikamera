@@ -125,6 +125,7 @@ export default function AttendanceClient() {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const cameraOpenRef = useRef<boolean>(false);
+  const submittingRef = useRef<boolean>(false);
 
   // Tab: attendance vs leave
   const [activeTab, setActiveTab] = useState<"absen" | "izin">("absen");
@@ -153,62 +154,91 @@ export default function AttendanceClient() {
     return () => clearTimeout(timer);
   }, [urlToken]);
 
-  const fetchServerStatus = useCallback(async (tk: string) => {
-    if (!tk) {
-      setLoading(false);
-      setErrorMsg(
-        "Token karyawan tidak ditemukan. Silakan pindai QR Code pribadi Anda."
-      );
-      return;
-    }
-
-    try {
-      setLoading(true);
-      setErrorMsg("");
-      const res = await fetch(
-        `/api/server-status?token=${encodeURIComponent(tk)}`,
-        { cache: "no-store" }
-      );
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || "Gagal memuat data karyawan.");
+  const fetchServerStatus = useCallback(
+    async (tk: string, devId?: string, opts?: { silent?: boolean }) => {
+      if (!tk) {
+        setLoading(false);
+        setErrorMsg(
+          "Token karyawan tidak ditemukan. Silakan pindai QR Code pribadi Anda."
+        );
+        return;
       }
 
-      const typed = data as ServerStatusResponse;
-      localStorage.setItem(TOKEN_STORAGE_KEY, tk);
-      setStatusData(typed);
-      setServerBaseEpoch(typed.serverWib.epochMs);
-      const nowMs = Date.now();
-      setClientSyncTime(nowMs);
-      setNowTick(nowMs);
-      setLeaveDate((prev) => prev || typed.serverWib.dateStr);
+      const silent = Boolean(opts?.silent);
+      try {
+        if (!silent) {
+          setLoading(true);
+          setErrorMsg("");
+        }
+        const headers: Record<string, string> = {
+          "X-Employee-Token": tk,
+        };
+        if (devId) {
+          headers["X-Device-Id"] = devId;
+        }
+        const res = await fetch("/api/server-status", {
+          cache: "no-store",
+          headers,
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          if (res.status === 429) {
+            throw new Error(
+              data.error ||
+                "Terlalu banyak permintaan. Tunggu sebentar lalu coba lagi."
+            );
+          }
+          throw new Error(data.error || "Gagal memuat data karyawan.");
+        }
 
-      if (typed.state.activeShift) {
-        setSelectedShiftId(typed.state.activeShift.id);
-      } else {
-        const openShifts = typed.shifts.filter(
-          (s) => s.window_state === "ON_TIME" || s.window_state === "LATE_ALLOWED"
-        );
-        if (openShifts.length === 1) {
-          setSelectedShiftId(openShifts[0].id);
+        const typed = data as ServerStatusResponse;
+        localStorage.setItem(TOKEN_STORAGE_KEY, tk);
+        if (
+          typeof window !== "undefined" &&
+          new URLSearchParams(window.location.search).has("token")
+        ) {
+          window.history.replaceState(null, "", "/absen");
+        }
+        setStatusData(typed);
+        setServerBaseEpoch(typed.serverWib.epochMs);
+        const nowMs = Date.now();
+        setClientSyncTime(nowMs);
+        setNowTick(nowMs);
+        setLeaveDate((prev) => prev || typed.serverWib.dateStr);
+
+        if (typed.state.activeShift) {
+          setSelectedShiftId(typed.state.activeShift.id);
+        } else {
+          const openShifts = typed.shifts.filter(
+            (s) =>
+              s.window_state === "ON_TIME" || s.window_state === "LATE_ALLOWED"
+          );
+          if (openShifts.length === 1) {
+            setSelectedShiftId(openShifts[0].id);
+          }
+        }
+      } catch (err) {
+        if (!silent) {
+          setErrorMsg(
+            err instanceof Error ? err.message : "Terjadi kesalahan jaringan."
+          );
+        }
+      } finally {
+        if (!silent) {
+          setLoading(false);
         }
       }
-    } catch (err) {
-      setErrorMsg(
-        err instanceof Error ? err.message : "Terjadi kesalahan jaringan."
-      );
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+    },
+    []
+  );
 
   useEffect(() => {
-    if (!token) return;
+    if (!token || !deviceId) return;
     const timer = setTimeout(() => {
-      void fetchServerStatus(token);
+      void fetchServerStatus(token, deviceId);
     }, 0);
     return () => clearTimeout(timer);
-  }, [token, fetchServerStatus]);
+  }, [token, deviceId, fetchServerStatus]);
 
   // Tick server WIB clock every second
   useEffect(() => {
@@ -219,14 +249,14 @@ export default function AttendanceClient() {
     return () => clearInterval(id);
   }, [serverBaseEpoch]);
 
-  // Refresh server status periodically (every 30s)
+  // Refresh server status periodically (every 30s), paused while camera modal is open
   useEffect(() => {
-    if (!token) return;
+    if (!token || !deviceId || cameraOpen) return;
     const id = setInterval(() => {
-      fetchServerStatus(token);
+      void fetchServerStatus(token, deviceId, { silent: true });
     }, 30000);
     return () => clearInterval(id);
-  }, [token, fetchServerStatus]);
+  }, [token, deviceId, cameraOpen, fetchServerStatus]);
 
   const refreshGps = useCallback(() => {
     if (typeof navigator === "undefined" || !navigator.geolocation) {
@@ -325,11 +355,7 @@ export default function AttendanceClient() {
     return openShifts.find((s) => s.id === selectedShiftId) || null;
   }, [statusData, liveShifts, openShifts, selectedShiftId]);
 
-  const isDifferentDevice = useMemo(() => {
-    if (!statusData || !deviceId) return false;
-    const reg = statusData.employee.registered_device_id;
-    return Boolean(reg && reg !== deviceId);
-  }, [statusData, deviceId]);
+  const isDifferentDevice = Boolean(statusData?.employee.is_different_device);
 
   const stopCamera = useCallback(() => {
     if (streamRef.current) {
@@ -536,7 +562,10 @@ export default function AttendanceClient() {
 
     canvas.toBlob(
       (blob) => {
-        if (!blob) return;
+        if (!blob) {
+          setCameraError("Gagal memproses foto selfie. Silakan coba lagi.");
+          return;
+        }
         setCapturedBlob(blob);
         const url = URL.createObjectURL(blob);
         setCapturedPreviewUrl(url);
@@ -566,9 +595,11 @@ export default function AttendanceClient() {
   };
 
   const handleSubmitAttendance = async () => {
+    if (submittingRef.current) return;
     if (!capturedBlob || !activeAction || !gps || !token || !deviceId) return;
     const submittedAction = activeAction;
 
+    submittingRef.current = true;
     setSubmitting(true);
     setErrorMsg("");
 
@@ -589,8 +620,24 @@ export default function AttendanceClient() {
         method: "POST",
         body: formData,
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
+        if (res.status === 409) {
+          void fetchServerStatus(token, deviceId, { silent: true });
+          throw new Error(data.error || "Absensi hari ini sudah tercatat.");
+        }
+        if (res.status === 413) {
+          throw new Error(
+            data.error ||
+              "Ukuran foto terlalu besar (maksimal 2 MB). Silakan foto ulang."
+          );
+        }
+        if (res.status === 429) {
+          throw new Error(
+            data.error ||
+              "Terlalu banyak percobaan. Tunggu beberapa saat lalu coba lagi."
+          );
+        }
         throw new Error(data.error || "Gagal menyimpan absensi.");
       }
 
@@ -600,19 +647,20 @@ export default function AttendanceClient() {
           data.waSent ? " & laporan terkirim ke WA Owner." : "."
         }`
       );
-      await fetchServerStatus(token);
+      await fetchServerStatus(token, deviceId);
     } catch (err) {
       setErrorMsg(
         err instanceof Error ? err.message : "Gagal mengirim absensi."
       );
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   };
 
   const handleSubmitLeave = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!token) return;
+    if (!token || leaveSubmitting) return;
     setLeaveSubmitting(true);
     setErrorMsg("");
     setSuccessMsg("");
@@ -628,15 +676,21 @@ export default function AttendanceClient() {
           reason: leaveReason,
         }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
+        if (res.status === 429) {
+          throw new Error(
+            data.error ||
+              "Terlalu banyak pengajuan. Tunggu beberapa menit lalu coba lagi."
+          );
+        }
         throw new Error(data.error || "Gagal mengirim pengajuan.");
       }
       setLeaveReason("");
       setSuccessMsg(
         "Pengajuan berhasil dikirim ke Owner melalui WhatsApp untuk disetujui."
       );
-      await fetchServerStatus(token);
+      await fetchServerStatus(token, deviceId);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Gagal mengirim izin.");
     } finally {
@@ -1040,12 +1094,16 @@ export default function AttendanceClient() {
                 <textarea
                   required
                   minLength={3}
+                  maxLength={500}
                   rows={3}
                   value={leaveReason}
                   onChange={(e) => setLeaveReason(e.target.value)}
                   placeholder="Contoh: Demam tinggi, atau tukar shift dengan Andi"
                   className="w-full min-w-0 rounded-xl border border-stone-300 px-3 py-2.5 text-base sm:text-sm"
                 />
+                <p className="text-[11px] text-stone-400 text-right mt-1 tabular-nums">
+                  {leaveReason.length}/500
+                </p>
               </div>
 
               <button
@@ -1151,7 +1209,16 @@ export default function AttendanceClient() {
             )}
           </div>
 
-          <div className="p-4 pb-[max(1rem,env(safe-area-inset-bottom))] bg-stone-950 border-t border-stone-800 shrink-0">
+          <div className="p-4 pb-[max(1rem,env(safe-area-inset-bottom))] bg-stone-950 border-t border-stone-800 shrink-0 space-y-3">
+            {errorMsg && (
+              <div
+                role="alert"
+                className="bg-red-950/90 border border-red-500/60 text-red-100 rounded-xl p-3 text-xs font-medium flex items-start gap-2"
+              >
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-400" />
+                <span className="min-w-0 break-words">{errorMsg}</span>
+              </div>
+            )}
             {!capturedPreviewUrl ? (
               <button
                 type="button"

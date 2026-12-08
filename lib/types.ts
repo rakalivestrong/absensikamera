@@ -84,6 +84,8 @@ export interface LeaveRequest {
   created_at?: string;
 }
 
+export type PublicLeaveRequest = Omit<LeaveRequest, "approval_token">;
+
 export interface EvaluatedShift extends Shift {
   window_state: "BEFORE_OPEN" | "ON_TIME" | "LATE_ALLOWED" | "CLOSED";
   late_minutes: number;
@@ -95,7 +97,8 @@ export interface ServerStatusResponse {
     id: string;
     name: string;
     role: string;
-    registered_device_id: string | null;
+    has_registered_device: boolean;
+    is_different_device: boolean;
   };
   store: StoreSettings;
   serverWib: {
@@ -114,7 +117,7 @@ export interface ServerStatusResponse {
     clockInLockReason: string | null;
     breakStartedAt: string | null;
   };
-  recentLeaves: LeaveRequest[];
+  recentLeaves: PublicLeaveRequest[];
 }
 
 export const CLOSING_CHECKLIST_ITEMS: ReadonlyArray<{
