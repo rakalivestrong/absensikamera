@@ -382,12 +382,12 @@ export async function POST(request: NextRequest) {
       throw insertErr;
     }
 
-    // Generate short-lived signed URL (10 min) for WhatsApp image delivery
+    // Generate short-lived signed URL (5 min) for WhatsApp image delivery
     let signedImageUrl: string | undefined;
     try {
       const { data: signedData } = await supabase.storage
         .from(ATTENDANCE_PHOTO_BUCKET)
-        .createSignedUrl(filePath, 600);
+        .createSignedUrl(filePath, 300);
       signedImageUrl = signedData?.signedUrl || undefined;
     } catch (signErr) {
       console.warn("[Attendance] Gagal membuat signed URL WA:", signErr);

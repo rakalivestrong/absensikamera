@@ -19,6 +19,7 @@ import {
   Plus,
   RefreshCw,
   Save,
+  Send,
   Settings,
   ShieldAlert,
   Trash2,
@@ -40,6 +41,11 @@ import {
 } from "@/lib/time";
 
 type AdminTab = "settings" | "employees" | "shifts" | "logs";
+
+interface WaStatusMeta {
+  provider: "fonnte" | "openwa" | "invalid";
+  configured: boolean;
+}
 
 export default function AdminDashboard() {
   const [authChecked, setAuthChecked] = useState(false);
@@ -66,6 +72,12 @@ export default function AdminDashboard() {
   });
   const [savingSettings, setSavingSettings] = useState(false);
   const [locatingGps, setLocatingGps] = useState(false);
+  const [waStatus, setWaStatus] = useState<WaStatusMeta | null>(null);
+  const [testingWa, setTestingWa] = useState(false);
+  const [waTestResult, setWaTestResult] = useState<{
+    type: "ok" | "err";
+    text: string;
+  } | null>(null);
 
   // Employees & QR
   const [employees, setEmployees] = useState<Employee[]>([]);
@@ -126,6 +138,8 @@ export default function AdminDashboard() {
     setPreviewPhoto(null);
     setEditingEmp(null);
     setPhotoLoadError(false);
+    setWaStatus(null);
+    setWaTestResult(null);
     setBannerMsg(null);
     setLoginError("Sesi admin telah berakhir. Silakan masuk kembali.");
   }, []);
@@ -154,6 +168,21 @@ export default function AdminDashboard() {
       return;
     }
     if (data.settings) setSettings(data.settings);
+    if (
+      data.wa_status &&
+      typeof data.wa_status === "object" &&
+      (data.wa_status.provider === "fonnte" ||
+        data.wa_status.provider === "openwa" ||
+        data.wa_status.provider === "invalid") &&
+      typeof data.wa_status.configured === "boolean"
+    ) {
+      setWaStatus({
+        provider: data.wa_status.provider,
+        configured: data.wa_status.configured,
+      });
+    } else {
+      setWaStatus(null);
+    }
   }, [showNotice, handleUnauthorized]);
 
   const loadEmployees = useCallback(async () => {
@@ -293,6 +322,8 @@ export default function AdminDashboard() {
       setPreviewPhoto(null);
       setEditingEmp(null);
       setPhotoLoadError(false);
+      setWaStatus(null);
+      setWaTestResult(null);
     }
   };
 
@@ -349,6 +380,64 @@ export default function AdminDashboard() {
       );
     } finally {
       setSavingSettings(false);
+    }
+  };
+
+  const handleTestWhatsApp = async () => {
+    if (testingWa || !waStatus?.configured) return;
+    setTestingWa(true);
+    setWaTestResult(null);
+    try {
+      const res = await fetch("/api/admin/settings/test-wa", {
+        method: "POST",
+      });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 429) {
+        const retryAfter = res.headers.get("Retry-After");
+        const retryHint =
+          retryAfter && /^\d+$/.test(retryAfter)
+            ? ` Coba lagi dalam ${Math.max(1, Math.ceil(Number(retryAfter) / 60))} menit.`
+            : "";
+        setWaTestResult({
+          type: "err",
+          text:
+            data.error ||
+            `Terlalu banyak permintaan tes WA.${retryHint || " Silakan coba lagi nanti."}`,
+        });
+        return;
+      }
+      if (!res.ok) {
+        setWaTestResult({
+          type: "err",
+          text: data.error || "Gagal mengirim pesan tes WhatsApp.",
+        });
+        return;
+      }
+      const resolvedProvider =
+        data.provider === "openwa" || data.provider === "fonnte"
+          ? data.provider
+          : waStatus.provider;
+      const providerLabel =
+        resolvedProvider === "openwa"
+          ? "OpenWA"
+          : resolvedProvider === "fonnte"
+            ? "Fonnte"
+            : "gateway WA";
+      setWaTestResult({
+        type: "ok",
+        text: `Pesan tes berhasil dikirim ke WA Owner via ${providerLabel}.`,
+      });
+    } catch {
+      setWaTestResult({
+        type: "err",
+        text: "Kesalahan jaringan saat mengirim pesan tes WhatsApp.",
+      });
+    } finally {
+      setTestingWa(false);
     }
   };
 
@@ -776,6 +865,71 @@ export default function AdminDashboard() {
                   className="w-full rounded-xl border border-stone-300 px-3 py-2 text-base sm:text-sm"
                 />
               </div>
+            </div>
+
+            <div className="p-3.5 sm:p-4 rounded-xl bg-stone-50 border border-stone-200 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2 min-w-0">
+                  <span className="text-xs font-bold text-stone-800">
+                    Gateway WhatsApp
+                  </span>
+                  {waStatus ? (
+                    <span
+                      className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-bold ${
+                        waStatus.configured
+                          ? "bg-emerald-100 text-emerald-800"
+                          : waStatus.provider === "invalid"
+                            ? "bg-red-100 text-red-700"
+                            : "bg-amber-100 text-amber-800"
+                      }`}
+                    >
+                      {waStatus.provider === "openwa"
+                        ? "OpenWA"
+                        : waStatus.provider === "fonnte"
+                          ? "Fonnte"
+                          : "Tidak valid"}{" "}
+                      •{" "}
+                      {waStatus.configured
+                        ? "Terkonfigurasi"
+                        : "Belum dikonfigurasi"}
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-stone-200 text-stone-700">
+                      Status belum tersedia
+                    </span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={handleTestWhatsApp}
+                  disabled={testingWa || !waStatus?.configured}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#4a2c18] hover:bg-[#3a2112] text-white text-xs font-bold disabled:opacity-45 disabled:cursor-not-allowed shrink-0"
+                >
+                  {testingWa ? (
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Send className="w-3.5 h-3.5" />
+                  )}
+                  {testingWa ? "Mengirim..." : "Kirim Tes WA"}
+                </button>
+              </div>
+              <p className="text-[11px] text-stone-500 leading-relaxed">
+                {waStatus?.configured
+                  ? "Uji koneksi gateway dengan mengirim pesan tes ke Nomor WA Owner yang tersimpan."
+                  : "Kredensial gateway WA diatur melalui environment variable server. Pastikan konfigurasi aktif lalu muat ulang halaman."}
+              </p>
+              {waTestResult && (
+                <div
+                  role={waTestResult.type === "err" ? "alert" : "status"}
+                  className={`p-2.5 rounded-xl border text-xs font-medium ${
+                    waTestResult.type === "ok"
+                      ? "bg-emerald-50 border-emerald-200 text-emerald-800"
+                      : "bg-red-50 border-red-200 text-red-800"
+                  }`}
+                >
+                  {waTestResult.text}
+                </div>
+              )}
             </div>
 
             <div className="p-3.5 sm:p-4 rounded-xl bg-stone-50 border border-stone-200 space-y-3">

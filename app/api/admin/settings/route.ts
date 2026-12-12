@@ -1,7 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import { isAdminAuthenticated, verifySameOrigin } from "@/lib/admin-auth";
 import { getSupabaseAdmin } from "@/lib/supabase-admin";
-import { normalizePhoneNumber } from "@/lib/whatsapp";
+import {
+  getWhatsAppConfigStatus,
+  normalizePhoneNumber,
+} from "@/lib/whatsapp";
 import {
   isValidLat,
   isValidLng,
@@ -28,7 +31,10 @@ export async function GET() {
       .limit(1)
       .maybeSingle();
     if (error) throw error;
-    return NextResponse.json({ settings: data }, { headers: NO_STORE_HEADERS });
+    return NextResponse.json(
+      { settings: data, wa_status: getWhatsAppConfigStatus() },
+      { headers: NO_STORE_HEADERS }
+    );
   } catch (err) {
     console.error("[GET /api/admin/settings]", err);
     return NextResponse.json(
@@ -146,7 +152,10 @@ export async function PUT(request: NextRequest) {
         .select("*")
         .single();
       if (error) throw error;
-      return NextResponse.json({ settings: data }, { headers: NO_STORE_HEADERS });
+      return NextResponse.json(
+        { settings: data, wa_status: getWhatsAppConfigStatus() },
+        { headers: NO_STORE_HEADERS }
+      );
     }
 
     const { data, error } = await supabase
@@ -155,7 +164,10 @@ export async function PUT(request: NextRequest) {
       .select("*")
       .single();
     if (error) throw error;
-    return NextResponse.json({ settings: data }, { headers: NO_STORE_HEADERS });
+    return NextResponse.json(
+      { settings: data, wa_status: getWhatsAppConfigStatus() },
+      { headers: NO_STORE_HEADERS }
+    );
   } catch (err) {
     console.error("[PUT /api/admin/settings]", err);
     return NextResponse.json(
