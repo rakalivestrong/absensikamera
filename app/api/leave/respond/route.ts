@@ -220,7 +220,7 @@ export async function POST(request: NextRequest) {
     return renderHtml(
       "Sesi Konfirmasi Kedaluwarsa",
       "ERROR",
-      "<p>Token konfirmasi tidak valid atau sudah kedaluwarsa. Buka kembali tautan dari WhatsApp.</p>",
+      "<p>Token konfirmasi tidak valid atau sudah kedaluwarsa. Buka kembali tautan persetujuan.</p>",
       false,
       403
     );

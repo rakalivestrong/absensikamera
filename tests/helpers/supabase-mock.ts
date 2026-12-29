@@ -141,6 +141,10 @@ export function createMockSupabase(options: MockSupabaseOptions = {}) {
         record.filters.push({ method: "neq", args });
         return builder;
       },
+      is: (...args: unknown[]) => {
+        record.filters.push({ method: "is", args });
+        return builder;
+      },
       gte: (...args: unknown[]) => {
         record.filters.push({ method: "gte", args });
         return builder;

@@ -1,10 +1,12 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import QRCode from "qrcode";
 import Link from "next/link";
 import {
+  AlertTriangle,
   ArrowLeft,
+  BarChart3,
   Calendar,
   Check,
   Clock,
@@ -13,13 +15,13 @@ import {
   Download,
   Edit3,
   Eye,
+  FileText,
   Lock,
   LogOut,
   MapPin,
   Plus,
   RefreshCw,
   Save,
-  Send,
   Settings,
   ShieldAlert,
   Trash2,
@@ -29,6 +31,7 @@ import {
 import {
   AttendanceRecord,
   Employee,
+  PublicLeaveRequest,
   Shift,
   StoreSettings,
 } from "@/lib/types";
@@ -40,11 +43,12 @@ import {
   getWibParts,
 } from "@/lib/time";
 
-type AdminTab = "settings" | "employees" | "shifts" | "logs";
+type AdminTab = "settings" | "employees" | "shifts" | "logs" | "leaves";
 
-interface WaStatusMeta {
-  provider: "fonnte" | "openwa" | "invalid";
-  configured: boolean;
+function formatAttendanceTypeLabel(type: string): string {
+  if (type === "CLOCK_IN") return "ABSEN MASUK";
+  if (type === "CLOCK_OUT") return "ABSEN KELUAR";
+  return type;
 }
 
 export default function AdminDashboard() {
@@ -70,14 +74,11 @@ export default function AdminDashboard() {
     owner_wa_number: "",
     max_break_minutes: 45,
   });
+  const [latInput, setLatInput] = useState("-6.5971");
+  const [lngInput, setLngInput] = useState("106.806");
+  const [radiusInput, setRadiusInput] = useState("50");
   const [savingSettings, setSavingSettings] = useState(false);
   const [locatingGps, setLocatingGps] = useState(false);
-  const [waStatus, setWaStatus] = useState<WaStatusMeta | null>(null);
-  const [testingWa, setTestingWa] = useState(false);
-  const [waTestResult, setWaTestResult] = useState<{
-    type: "ok" | "err";
-    text: string;
-  } | null>(null);
 
   // Employees & QR
   const [employees, setEmployees] = useState<Employee[]>([]);
@@ -107,10 +108,21 @@ export default function AdminDashboard() {
   const [logEnd, setLogEnd] = useState("");
   const [logEmpId, setLogEmpId] = useState("");
   const [attendances, setAttendances] = useState<AttendanceRecord[]>([]);
+  const [attendancesTruncated, setAttendancesTruncated] = useState(false);
+  const initialLogsLoadedRef = useRef(false);
+  const [chartSort, setChartSort] = useState<"most_present" | "most_late">(
+    "most_present"
+  );
   const [previewPhoto, setPreviewPhoto] = useState<AttendanceRecord | null>(
     null
   );
   const [photoLoadError, setPhotoLoadError] = useState(false);
+
+  // Leave requests
+  const [leaves, setLeaves] = useState<PublicLeaveRequest[]>([]);
+  const [respondingLeaveId, setRespondingLeaveId] = useState<string | null>(
+    null
+  );
 
   useEffect(() => {
     let active = true;
@@ -138,8 +150,6 @@ export default function AdminDashboard() {
     setPreviewPhoto(null);
     setEditingEmp(null);
     setPhotoLoadError(false);
-    setWaStatus(null);
-    setWaTestResult(null);
     setBannerMsg(null);
     setLoginError("Sesi admin telah berakhir. Silakan masuk kembali.");
   }, []);
@@ -167,21 +177,11 @@ export default function AdminDashboard() {
       showNotice("err", data.error || "Gagal memuat pengaturan toko.");
       return;
     }
-    if (data.settings) setSettings(data.settings);
-    if (
-      data.wa_status &&
-      typeof data.wa_status === "object" &&
-      (data.wa_status.provider === "fonnte" ||
-        data.wa_status.provider === "openwa" ||
-        data.wa_status.provider === "invalid") &&
-      typeof data.wa_status.configured === "boolean"
-    ) {
-      setWaStatus({
-        provider: data.wa_status.provider,
-        configured: data.wa_status.configured,
-      });
-    } else {
-      setWaStatus(null);
+    if (data.settings) {
+      setSettings(data.settings);
+      setLatInput(String(data.settings.latitude));
+      setLngInput(String(data.settings.longitude));
+      setRadiusInput(String(data.settings.max_radius_meters));
     }
   }, [showNotice, handleUnauthorized]);
 
@@ -249,29 +249,131 @@ export default function AdminDashboard() {
       return;
     }
     setAttendances(data.attendances || []);
+    setAttendancesTruncated(Boolean(data.truncated));
   }, [logStart, logEnd, logEmpId, showNotice, handleUnauthorized]);
 
+  const loadLeaves = useCallback(async () => {
+    const res = await fetch("/api/admin/leaves", { cache: "no-store" });
+    if (res.status === 401) {
+      handleUnauthorized();
+      return;
+    }
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      showNotice("err", data.error || "Gagal memuat pengajuan izin.");
+      return;
+    }
+    setLeaves(data.leaves || []);
+  }, [showNotice, handleUnauthorized]);
+
   useEffect(() => {
-    if (!authenticated) return;
+    if (!authenticated) {
+      initialLogsLoadedRef.current = false;
+      return;
+    }
     let active = true;
     const timer = setTimeout(() => {
       if (!active) return;
       void loadSettings();
       void loadEmployees();
       void loadShifts();
-      void loadAttendances();
+      void loadLeaves();
     }, 0);
     return () => {
       active = false;
       clearTimeout(timer);
     };
-  }, [
-    authenticated,
-    loadSettings,
-    loadEmployees,
-    loadShifts,
-    loadAttendances,
-  ]);
+  }, [authenticated, loadSettings, loadEmployees, loadShifts, loadLeaves]);
+
+  useEffect(() => {
+    if (!authenticated || !logStart || !logEnd || initialLogsLoadedRef.current) {
+      return;
+    }
+    initialLogsLoadedRef.current = true;
+    const timer = setTimeout(() => {
+      void loadAttendances();
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [authenticated, logStart, logEnd, loadAttendances]);
+
+  const attendanceSummary = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        employeeId: string;
+        name: string;
+        role: string;
+        onTimeCount: number;
+        lateCount: number;
+        totalIn: number;
+        clockOutCount: number;
+      }
+    >();
+
+    let totalClockIn = 0;
+    let totalOnTime = 0;
+    let totalLate = 0;
+    let totalClockOut = 0;
+
+    for (const a of attendances) {
+      const empId = a.employee_id || a.employees?.name || "unknown";
+      let entry = map.get(empId);
+      if (!entry) {
+        entry = {
+          employeeId: empId,
+          name: a.employees?.name || "Karyawan",
+          role: a.employees?.role || "-",
+          onTimeCount: 0,
+          lateCount: 0,
+          totalIn: 0,
+          clockOutCount: 0,
+        };
+        map.set(empId, entry);
+      }
+
+      if (a.attendance_type === "CLOCK_IN") {
+        totalClockIn += 1;
+        entry.totalIn += 1;
+        if (a.status === "TERLAMBAT") {
+          entry.lateCount += 1;
+          totalLate += 1;
+        } else {
+          entry.onTimeCount += 1;
+          totalOnTime += 1;
+        }
+      } else if (a.attendance_type === "CLOCK_OUT") {
+        entry.clockOutCount += 1;
+        totalClockOut += 1;
+      }
+    }
+
+    const rows = Array.from(map.values()).filter(
+      (r) => r.totalIn > 0 || r.clockOutCount > 0
+    );
+
+    rows.sort((a, b) => {
+      if (chartSort === "most_late") {
+        if (b.lateCount !== a.lateCount) return b.lateCount - a.lateCount;
+        if (b.totalIn !== a.totalIn) return b.totalIn - a.totalIn;
+        return a.name.localeCompare(b.name);
+      }
+      if (b.onTimeCount !== a.onTimeCount) return b.onTimeCount - a.onTimeCount;
+      if (b.totalIn !== a.totalIn) return b.totalIn - a.totalIn;
+      if (a.lateCount !== b.lateCount) return a.lateCount - b.lateCount;
+      return a.name.localeCompare(b.name);
+    });
+
+    const maxTotalIn = rows.reduce((max, r) => Math.max(max, r.totalIn), 1);
+
+    return {
+      rows,
+      maxTotalIn,
+      totalClockIn,
+      totalOnTime,
+      totalLate,
+      totalClockOut,
+    };
+  }, [attendances, chartSort]);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -322,8 +424,6 @@ export default function AdminDashboard() {
       setPreviewPhoto(null);
       setEditingEmp(null);
       setPhotoLoadError(false);
-      setWaStatus(null);
-      setWaTestResult(null);
     }
   };
 
@@ -335,11 +435,15 @@ export default function AdminDashboard() {
     setLocatingGps(true);
     navigator.geolocation.getCurrentPosition(
       (pos) => {
+        const lat = Number(pos.coords.latitude.toFixed(6));
+        const lng = Number(pos.coords.longitude.toFixed(6));
         setSettings((prev) => ({
           ...prev,
-          latitude: Number(pos.coords.latitude.toFixed(6)),
-          longitude: Number(pos.coords.longitude.toFixed(6)),
+          latitude: lat,
+          longitude: lng,
         }));
+        setLatInput(String(lat));
+        setLngInput(String(lng));
         setLocatingGps(false);
         showNotice(
           "ok",
@@ -358,12 +462,33 @@ export default function AdminDashboard() {
 
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
+    const latitude = Number(latInput);
+    const longitude = Number(lngInput);
+    const maxRadius = Number(radiusInput);
+    if (
+      !latInput.trim() ||
+      !lngInput.trim() ||
+      !radiusInput.trim() ||
+      !Number.isFinite(latitude) ||
+      !Number.isFinite(longitude) ||
+      !Number.isFinite(maxRadius)
+    ) {
+      showNotice("err", "Latitude, longitude, dan radius wajib berupa angka valid.");
+      return;
+    }
+
     setSavingSettings(true);
     try {
+      const payload = {
+        ...settings,
+        latitude,
+        longitude,
+        max_radius_meters: maxRadius,
+      };
       const res = await fetch("/api/admin/settings", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(settings),
+        body: JSON.stringify(payload),
       });
       if (res.status === 401) {
         handleUnauthorized();
@@ -372,6 +497,9 @@ export default function AdminDashboard() {
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || "Gagal menyimpan pengaturan.");
       setSettings(data.settings);
+      setLatInput(String(data.settings.latitude));
+      setLngInput(String(data.settings.longitude));
+      setRadiusInput(String(data.settings.max_radius_meters));
       showNotice("ok", "Pengaturan toko berhasil disimpan.");
     } catch (err) {
       showNotice(
@@ -380,64 +508,6 @@ export default function AdminDashboard() {
       );
     } finally {
       setSavingSettings(false);
-    }
-  };
-
-  const handleTestWhatsApp = async () => {
-    if (testingWa || !waStatus?.configured) return;
-    setTestingWa(true);
-    setWaTestResult(null);
-    try {
-      const res = await fetch("/api/admin/settings/test-wa", {
-        method: "POST",
-      });
-      if (res.status === 401) {
-        handleUnauthorized();
-        return;
-      }
-      const data = await res.json().catch(() => ({}));
-      if (res.status === 429) {
-        const retryAfter = res.headers.get("Retry-After");
-        const retryHint =
-          retryAfter && /^\d+$/.test(retryAfter)
-            ? ` Coba lagi dalam ${Math.max(1, Math.ceil(Number(retryAfter) / 60))} menit.`
-            : "";
-        setWaTestResult({
-          type: "err",
-          text:
-            data.error ||
-            `Terlalu banyak permintaan tes WA.${retryHint || " Silakan coba lagi nanti."}`,
-        });
-        return;
-      }
-      if (!res.ok) {
-        setWaTestResult({
-          type: "err",
-          text: data.error || "Gagal mengirim pesan tes WhatsApp.",
-        });
-        return;
-      }
-      const resolvedProvider =
-        data.provider === "openwa" || data.provider === "fonnte"
-          ? data.provider
-          : waStatus.provider;
-      const providerLabel =
-        resolvedProvider === "openwa"
-          ? "OpenWA"
-          : resolvedProvider === "fonnte"
-            ? "Fonnte"
-            : "gateway WA";
-      setWaTestResult({
-        type: "ok",
-        text: `Pesan tes berhasil dikirim ke WA Owner via ${providerLabel}.`,
-      });
-    } catch {
-      setWaTestResult({
-        type: "err",
-        text: "Kesalahan jaringan saat mengirim pesan tes WhatsApp.",
-      });
-    } finally {
-      setTestingWa(false);
     }
   };
 
@@ -650,6 +720,42 @@ export default function AdminDashboard() {
     }
   };
 
+  const handleRespondLeave = async (
+    id: string,
+    status: "APPROVED" | "REJECTED"
+  ) => {
+    setRespondingLeaveId(id);
+    try {
+      const res = await fetch("/api/admin/leaves", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id, status }),
+      });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || "Gagal memproses pengajuan.");
+      }
+      await loadLeaves();
+      showNotice(
+        "ok",
+        status === "APPROVED"
+          ? "Pengajuan izin disetujui."
+          : "Pengajuan izin ditolak."
+      );
+    } catch (err) {
+      showNotice(
+        "err",
+        err instanceof Error ? err.message : "Gagal memproses pengajuan."
+      );
+    } finally {
+      setRespondingLeaveId(null);
+    }
+  };
+
   const handleDeleteShift = async (id: string) => {
     if (!confirm("Hapus shift ini?")) return;
     try {
@@ -663,6 +769,15 @@ export default function AdminDashboard() {
       if (!res.ok) {
         const data = await res.json().catch(() => ({}));
         throw new Error(data.error || "Gagal menghapus shift.");
+      }
+      if (editingShiftId === id) {
+        setEditingShiftId(null);
+        setShiftForm({
+          name: "",
+          open_time: "07:00",
+          on_time_deadline: "07:15",
+          is_active: true,
+        });
       }
       await loadShifts();
       showNotice("ok", "Shift dihapus.");
@@ -744,7 +859,14 @@ export default function AdminDashboard() {
     );
   }
 
-  const tabs: Array<{ id: AdminTab; label: string; icon: React.ReactNode }> = [
+  const pendingLeaveCount = leaves.filter((l) => l.status === "PENDING").length;
+
+  const tabs: Array<{
+    id: AdminTab;
+    label: string;
+    icon: React.ReactNode;
+    badge?: number;
+  }> = [
     {
       id: "settings",
       label: "Pengaturan Toko",
@@ -760,6 +882,12 @@ export default function AdminDashboard() {
       id: "logs",
       label: "Log & Foto",
       icon: <Calendar className="w-4 h-4" />,
+    },
+    {
+      id: "leaves",
+      label: "Izin & Tukar Shift",
+      icon: <FileText className="w-4 h-4" />,
+      badge: pendingLeaveCount > 0 ? pendingLeaveCount : undefined,
     },
   ];
 
@@ -805,6 +933,11 @@ export default function AdminDashboard() {
             >
               {t.icon}
               {t.label}
+              {t.badge !== undefined && (
+                <span className="ml-0.5 px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-500 text-stone-950 leading-none">
+                  {t.badge}
+                </span>
+              )}
             </button>
           ))}
         </nav>
@@ -831,105 +964,19 @@ export default function AdminDashboard() {
               Pengaturan Lokasi & Operasional Toko
             </h2>
 
-            <div className="grid sm:grid-cols-2 gap-4">
-              <div>
-                <label className="block text-xs font-semibold text-stone-700 mb-1">
-                  Nama Coffeeshop
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={settings.store_name}
-                  onChange={(e) =>
-                    setSettings({ ...settings, store_name: e.target.value })
-                  }
-                  className="w-full rounded-xl border border-stone-300 px-3 py-2 text-base sm:text-sm"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-semibold text-stone-700 mb-1">
-                  Nomor WA Pribadi Owner (628xxx)
-                </label>
-                <input
-                  type="text"
-                  inputMode="tel"
-                  value={settings.owner_wa_number}
-                  onChange={(e) =>
-                    setSettings({
-                      ...settings,
-                      owner_wa_number: e.target.value,
-                    })
-                  }
-                  placeholder="6281234567890"
-                  className="w-full rounded-xl border border-stone-300 px-3 py-2 text-base sm:text-sm"
-                />
-              </div>
-            </div>
-
-            <div className="p-3.5 sm:p-4 rounded-xl bg-stone-50 border border-stone-200 space-y-2.5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap items-center gap-2 min-w-0">
-                  <span className="text-xs font-bold text-stone-800">
-                    Gateway WhatsApp
-                  </span>
-                  {waStatus ? (
-                    <span
-                      className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-bold ${
-                        waStatus.configured
-                          ? "bg-emerald-100 text-emerald-800"
-                          : waStatus.provider === "invalid"
-                            ? "bg-red-100 text-red-700"
-                            : "bg-amber-100 text-amber-800"
-                      }`}
-                    >
-                      {waStatus.provider === "openwa"
-                        ? "OpenWA"
-                        : waStatus.provider === "fonnte"
-                          ? "Fonnte"
-                          : "Tidak valid"}{" "}
-                      •{" "}
-                      {waStatus.configured
-                        ? "Terkonfigurasi"
-                        : "Belum dikonfigurasi"}
-                    </span>
-                  ) : (
-                    <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-stone-200 text-stone-700">
-                      Status belum tersedia
-                    </span>
-                  )}
-                </div>
-                <button
-                  type="button"
-                  onClick={handleTestWhatsApp}
-                  disabled={testingWa || !waStatus?.configured}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#4a2c18] hover:bg-[#3a2112] text-white text-xs font-bold disabled:opacity-45 disabled:cursor-not-allowed shrink-0"
-                >
-                  {testingWa ? (
-                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <Send className="w-3.5 h-3.5" />
-                  )}
-                  {testingWa ? "Mengirim..." : "Kirim Tes WA"}
-                </button>
-              </div>
-              <p className="text-[11px] text-stone-500 leading-relaxed">
-                {waStatus?.configured
-                  ? "Uji koneksi gateway dengan mengirim pesan tes ke Nomor WA Owner yang tersimpan."
-                  : "Kredensial gateway WA diatur melalui environment variable server. Pastikan konfigurasi aktif lalu muat ulang halaman."}
-              </p>
-              {waTestResult && (
-                <div
-                  role={waTestResult.type === "err" ? "alert" : "status"}
-                  className={`p-2.5 rounded-xl border text-xs font-medium ${
-                    waTestResult.type === "ok"
-                      ? "bg-emerald-50 border-emerald-200 text-emerald-800"
-                      : "bg-red-50 border-red-200 text-red-800"
-                  }`}
-                >
-                  {waTestResult.text}
-                </div>
-              )}
+            <div>
+              <label className="block text-xs font-semibold text-stone-700 mb-1">
+                Nama Coffeeshop
+              </label>
+              <input
+                type="text"
+                required
+                value={settings.store_name}
+                onChange={(e) =>
+                  setSettings({ ...settings, store_name: e.target.value })
+                }
+                className="w-full rounded-xl border border-stone-300 px-3 py-2 text-base sm:text-sm"
+              />
             </div>
 
             <div className="p-3.5 sm:p-4 rounded-xl bg-stone-50 border border-stone-200 space-y-3">
@@ -958,13 +1005,8 @@ export default function AdminDashboard() {
                     type="number"
                     step="any"
                     required
-                    value={settings.latitude}
-                    onChange={(e) =>
-                      setSettings({
-                        ...settings,
-                        latitude: Number(e.target.value),
-                      })
-                    }
+                    value={latInput}
+                    onChange={(e) => setLatInput(e.target.value)}
                     className="w-full rounded-xl border border-stone-300 px-3 py-2 text-base sm:text-sm bg-white"
                   />
                 </div>
@@ -976,13 +1018,8 @@ export default function AdminDashboard() {
                     type="number"
                     step="any"
                     required
-                    value={settings.longitude}
-                    onChange={(e) =>
-                      setSettings({
-                        ...settings,
-                        longitude: Number(e.target.value),
-                      })
-                    }
+                    value={lngInput}
+                    onChange={(e) => setLngInput(e.target.value)}
                     className="w-full rounded-xl border border-stone-300 px-3 py-2 text-base sm:text-sm bg-white"
                   />
                 </div>
@@ -994,13 +1031,8 @@ export default function AdminDashboard() {
                     type="number"
                     min={10}
                     required
-                    value={settings.max_radius_meters}
-                    onChange={(e) =>
-                      setSettings({
-                        ...settings,
-                        max_radius_meters: Number(e.target.value),
-                      })
-                    }
+                    value={radiusInput}
+                    onChange={(e) => setRadiusInput(e.target.value)}
                     className="w-full rounded-xl border border-stone-300 px-3 py-2 text-base sm:text-sm bg-white"
                   />
                 </div>
@@ -1425,6 +1457,170 @@ export default function AdminDashboard() {
               </button>
             </div>
 
+            {attendancesTruncated && (
+              <div className="bg-amber-50 border border-amber-200 text-amber-900 rounded-xl p-3.5 text-xs font-medium flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600" />
+                <span>
+                  Data dibatasi maksimal 500 baris terbaru. Persempit rentang
+                  tanggal atau pilih karyawan tertentu agar ringkasan dan grafik
+                  akurat.
+                </span>
+              </div>
+            )}
+
+            {/* Attendance Chart */}
+            <section className="bg-white rounded-2xl p-4 sm:p-5 border border-stone-200 shadow-sm space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <div className="w-8 h-8 rounded-xl bg-amber-100 text-[#4a2c18] flex items-center justify-center shrink-0">
+                    <BarChart3 className="w-4 h-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <h2 className="text-sm font-bold text-stone-900">
+                      Grafik Kehadiran & Keterlambatan
+                    </h2>
+                    <p className="text-[11px] text-stone-500">
+                      Periode {logStart || "-"} s.d. {logEnd || "-"}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setChartSort("most_present")}
+                    className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold border transition-colors ${
+                      chartSort === "most_present"
+                        ? "bg-[#4a2c18] text-white border-[#4a2c18]"
+                        : "bg-stone-50 text-stone-700 border-stone-200 hover:bg-stone-100"
+                    }`}
+                  >
+                    Sering Masuk
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setChartSort("most_late")}
+                    className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold border transition-colors ${
+                      chartSort === "most_late"
+                        ? "bg-[#4a2c18] text-white border-[#4a2c18]"
+                        : "bg-stone-50 text-stone-700 border-stone-200 hover:bg-stone-100"
+                    }`}
+                  >
+                    Sering Telat
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+                <div className="p-2.5 rounded-xl bg-stone-50 border border-stone-200">
+                  <p className="text-[11px] text-stone-500">Total Masuk</p>
+                  <p className="text-base font-bold text-stone-900 tabular-nums mt-0.5">
+                    {attendanceSummary.totalClockIn}
+                  </p>
+                </div>
+                <div className="p-2.5 rounded-xl bg-emerald-50 border border-emerald-200">
+                  <p className="text-[11px] text-emerald-700">Tepat Waktu</p>
+                  <p className="text-base font-bold text-emerald-900 tabular-nums mt-0.5">
+                    {attendanceSummary.totalOnTime}
+                  </p>
+                </div>
+                <div className="p-2.5 rounded-xl bg-red-50 border border-red-200">
+                  <p className="text-[11px] text-red-700">Telat Masuk</p>
+                  <p className="text-base font-bold text-red-900 tabular-nums mt-0.5">
+                    {attendanceSummary.totalLate}
+                  </p>
+                </div>
+                <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-200">
+                  <p className="text-[11px] text-[#4a2c18]">Absen Keluar</p>
+                  <p className="text-base font-bold text-[#4a2c18] tabular-nums mt-0.5">
+                    {attendanceSummary.totalClockOut}
+                  </p>
+                </div>
+              </div>
+
+              {attendanceSummary.rows.length === 0 ? (
+                <p className="text-xs text-stone-500 text-center py-4">
+                  Belum ada data absensi untuk ditampilkan pada grafik.
+                </p>
+              ) : (
+                <div className="space-y-3">
+                  <div className="flex flex-wrap items-center gap-4 text-[11px] text-stone-600">
+                    <span className="inline-flex items-center gap-1.5 font-semibold">
+                      <span className="w-2.5 h-2.5 rounded-sm bg-emerald-500 inline-block" />
+                      Masuk Tepat Waktu
+                    </span>
+                    <span className="inline-flex items-center gap-1.5 font-semibold">
+                      <span className="w-2.5 h-2.5 rounded-sm bg-red-500 inline-block" />
+                      Telat Masuk
+                    </span>
+                  </div>
+
+                  <div className="space-y-2.5">
+                    {attendanceSummary.rows.map((row) => {
+                      const onTimeWidth = Math.round(
+                        (row.onTimeCount / attendanceSummary.maxTotalIn) * 100
+                      );
+                      const lateWidth = Math.round(
+                        (row.lateCount / attendanceSummary.maxTotalIn) * 100
+                      );
+                      return (
+                        <div key={row.employeeId} className="space-y-1">
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                            <div className="min-w-0 flex items-center gap-1.5">
+                              <span className="font-bold text-stone-900 truncate">
+                                {row.name}
+                              </span>
+                              <span className="text-[11px] text-stone-500 shrink-0">
+                                ({row.role})
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-2 text-[11px] font-semibold tabular-nums shrink-0">
+                              <span className="text-emerald-700">
+                                {row.onTimeCount} tepat
+                              </span>
+                              <span className="text-stone-300">•</span>
+                              <span className="text-red-700">
+                                {row.lateCount} telat
+                              </span>
+                              <span className="text-stone-300">•</span>
+                              <span className="text-stone-600">
+                                {row.clockOutCount} keluar
+                              </span>
+                            </div>
+                          </div>
+
+                          <div
+                            className="w-full h-5 rounded-lg bg-stone-100 border border-stone-200 overflow-hidden flex"
+                            role="img"
+                            aria-label={`${row.name}: ${row.onTimeCount} tepat waktu, ${row.lateCount} terlambat, ${row.clockOutCount} absen keluar`}
+                          >
+                            {row.onTimeCount > 0 && (
+                              <div
+                                style={{
+                                  width: `${Math.max(onTimeWidth, 4)}%`,
+                                }}
+                                title={`Tepat Waktu: ${row.onTimeCount}`}
+                                className="h-full bg-emerald-500 transition-all duration-300"
+                              />
+                            )}
+                            {row.lateCount > 0 && (
+                              <div
+                                style={{
+                                  width: `${Math.max(lateWidth, 4)}%`,
+                                }}
+                                title={`Terlambat: ${row.lateCount}`}
+                                className="h-full bg-red-500 transition-all duration-300"
+                              />
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </section>
+
             {/* Mobile Card View */}
             <div className="md:hidden space-y-3">
               {attendances.length === 0 ? (
@@ -1457,14 +1653,13 @@ export default function AdminDashboard() {
                         </div>
                         <span
                           className={`inline-block px-2 py-0.5 rounded-full text-[10px] font-bold shrink-0 text-right ${
-                            a.status === "TERLAMBAT" ||
-                            a.status === "LEBIH_ISTIRAHAT"
+                            a.status === "TERLAMBAT"
                               ? "bg-red-100 text-red-700"
                               : "bg-emerald-100 text-emerald-700"
                           }`}
                         >
                           {a.status === "TERLAMBAT"
-                            ? `TERLAMBAT ${formatLateDuration(
+                            ? `TERLAMBAT ABSEN ${formatLateDuration(
                                 lateSec,
                                 a.late_minutes
                               )}`
@@ -1474,9 +1669,7 @@ export default function AdminDashboard() {
 
                       <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
                         <span className="px-2 py-0.5 rounded-full bg-stone-100 text-stone-800 font-semibold">
-                          {a.attendance_type === "CLOCK_IN"
-                            ? "ABSEN MASUK"
-                            : a.attendance_type}
+                          {formatAttendanceTypeLabel(a.attendance_type)}
                           {a.shifts?.name ? ` • ${a.shifts.name}` : ""}
                         </span>
                         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-stone-100 text-stone-700 font-semibold">
@@ -1553,9 +1746,7 @@ export default function AdminDashboard() {
                           </td>
                           <td className="p-3">
                             <p className="font-semibold text-stone-800">
-                              {a.attendance_type === "CLOCK_IN"
-                                ? "ABSEN MASUK"
-                                : a.attendance_type}
+                              {formatAttendanceTypeLabel(a.attendance_type)}
                             </p>
                             <p className="text-[11px] text-stone-500">
                               {a.shifts?.name || "-"}
@@ -1564,14 +1755,13 @@ export default function AdminDashboard() {
                           <td className="p-3">
                             <span
                               className={`inline-block px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                                a.status === "TERLAMBAT" ||
-                                a.status === "LEBIH_ISTIRAHAT"
+                                a.status === "TERLAMBAT"
                                   ? "bg-red-100 text-red-700"
                                   : "bg-emerald-100 text-emerald-700"
                               }`}
                             >
                               {a.status === "TERLAMBAT"
-                                ? `TERLAMBAT ${formatLateDuration(
+                                ? `TERLAMBAT ABSEN ${formatLateDuration(
                                     lateSec,
                                     a.late_minutes
                                   )}`
@@ -1613,6 +1803,96 @@ export default function AdminDashboard() {
             </div>
           </div>
         )}
+
+        {/* TAB 5: LEAVES */}
+        {tab === "leaves" && (
+          <div className="space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-sm font-bold text-stone-900">
+                Daftar Pengajuan Izin, Sakit & Tukar Shift
+              </h2>
+              <button
+                type="button"
+                onClick={loadLeaves}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-stone-200 hover:bg-stone-50 text-xs font-semibold text-stone-700"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                Refresh
+              </button>
+            </div>
+
+            {leaves.length === 0 ? (
+              <div className="bg-white rounded-2xl p-6 border border-stone-200 text-center text-xs text-stone-500">
+                Belum ada pengajuan izin atau tukar shift.
+              </div>
+            ) : (
+              <div className="grid gap-3">
+                {leaves.map((lv) => (
+                  <div
+                    key={lv.id}
+                    className="bg-white rounded-2xl p-4 border border-stone-200 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                  >
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-bold text-sm text-stone-900">
+                          {lv.employees?.name || "Karyawan"}
+                        </span>
+                        {lv.employees?.role && (
+                          <span className="text-[11px] text-stone-500">
+                            ({lv.employees.role})
+                          </span>
+                        )}
+                        <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-stone-100 text-stone-800">
+                          {lv.type.replace("_", " ")}
+                        </span>
+                        <span
+                          className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                            lv.status === "APPROVED"
+                              ? "bg-emerald-100 text-emerald-700"
+                              : lv.status === "REJECTED"
+                                ? "bg-red-100 text-red-700"
+                                : "bg-amber-100 text-amber-800"
+                          }`}
+                        >
+                          {lv.status}
+                        </span>
+                      </div>
+                      <p className="text-xs font-semibold text-stone-700">
+                        Tanggal: {lv.date}
+                      </p>
+                      <p className="text-xs text-stone-600 break-words">
+                        {lv.reason}
+                      </p>
+                    </div>
+
+                    {lv.status === "PENDING" && (
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          disabled={respondingLeaveId === lv.id}
+                          onClick={() => handleRespondLeave(lv.id, "APPROVED")}
+                          className="inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold disabled:opacity-50"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                          Setujui
+                        </button>
+                        <button
+                          type="button"
+                          disabled={respondingLeaveId === lv.id}
+                          onClick={() => handleRespondLeave(lv.id, "REJECTED")}
+                          className="inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold disabled:opacity-50"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                          Tolak
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Full-size Photo Modal */}
@@ -1623,9 +1903,7 @@ export default function AdminDashboard() {
               <div className="min-w-0">
                 <p className="text-sm font-bold text-stone-900 truncate">
                   {previewPhoto.employees?.name} —{" "}
-                  {previewPhoto.attendance_type === "CLOCK_IN"
-                    ? "ABSEN MASUK"
-                    : previewPhoto.attendance_type}
+                  {formatAttendanceTypeLabel(previewPhoto.attendance_type)}
                 </p>
                 <p className="text-xs text-stone-500 truncate">
                   {formatWibTimestamp(previewPhoto.server_timestamp)}

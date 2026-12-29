@@ -2,9 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
 import { createMockSupabase } from "../helpers/supabase-mock";
 
-const { mockSupabaseRef, sendWaMock } = vi.hoisted(() => ({
+const { mockSupabaseRef } = vi.hoisted(() => ({
   mockSupabaseRef: { current: null as ReturnType<typeof createMockSupabase> | null },
-  sendWaMock: vi.fn(async () => ({ ok: true })),
 }));
 
 vi.mock("@/lib/supabase-admin", () => ({
@@ -16,15 +15,8 @@ vi.mock("@/lib/supabase-admin", () => ({
   }),
 }));
 
-vi.mock("@/lib/whatsapp", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/whatsapp")>();
-  return {
-    ...actual,
-    sendWhatsAppToOwner: sendWaMock,
-  };
-});
-
 import { GET as serverStatusGET } from "@/app/api/server-status/route";
+import { getWibParts } from "@/lib/time";
 import { POST as leavePOST } from "@/app/api/leave/route";
 import * as leaveRespondRoute from "@/app/api/leave/respond/route";
 
@@ -33,7 +25,6 @@ const LEAVE_APPROVAL_TOKEN = "f0e1d2c3b4a5968778695a4b3c2d1e0f11223344";
 
 describe("T1 & T5: Leave token stripping, server-status contract & trusted origin", () => {
   beforeEach(() => {
-    sendWaMock.mockClear();
     vi.stubEnv("NODE_ENV", "test");
     vi.stubEnv("APP_BASE_URL", "https://kopitiam.example.com");
     vi.stubEnv("ADMIN_SESSION_SECRET", "s".repeat(64));
@@ -95,8 +86,8 @@ describe("T1 & T5: Leave token stripping, server-status contract & trusted origi
                 employee_id: "11111111-1111-4111-8111-111111111111",
                 shift_id: "33333333-3333-4333-8333-333333333333",
                 attendance_type: "CLOCK_IN",
-                attendance_date: "2026-12-08",
-                server_timestamp: "2026-12-08T00:05:00.000Z",
+                attendance_date: getWibParts().dateStr,
+                server_timestamp: new Date().toISOString(),
                 status: "TEPAT_WAKTU",
                 late_minutes: 0,
                 latitude: -6.5971,
@@ -263,16 +254,9 @@ describe("T1 & T5: Leave token stripping, server-status contract & trusted origi
     expect(res.status).toBe(200);
     const body = await res.json();
     expect(body.success).toBe(true);
+    expect(body.waSent).toBeUndefined();
     expect(JSON.stringify(body)).not.toContain("approval_token");
     expect(body.leave.approval_token).toBeUndefined();
-
-    // WA link must use trusted APP_BASE_URL, never evil.attacker.example
-    expect(sendWaMock).toHaveBeenCalledTimes(1);
-    const waPayload = (sendWaMock.mock.calls[0] as unknown as [{ message: string }])[0];
-    expect(waPayload.message).toContain(
-      "https://kopitiam.example.com/api/leave/respond?token="
-    );
-    expect(waPayload.message).not.toContain("evil.attacker.example");
   });
 });
 

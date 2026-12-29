@@ -4,10 +4,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
 import { createMockSupabase } from "../helpers/supabase-mock";
 
-const { mockCookieStore, mockSupabaseRef, sendWaMock } = vi.hoisted(() => ({
+const { mockCookieStore, mockSupabaseRef } = vi.hoisted(() => ({
   mockCookieStore: new Map<string, string>(),
   mockSupabaseRef: { current: null as ReturnType<typeof createMockSupabase> | null },
-  sendWaMock: vi.fn(async () => ({ ok: true })),
 }));
 
 vi.mock("next/headers", () => ({
@@ -28,14 +27,6 @@ vi.mock("@/lib/supabase-admin", () => ({
   }),
 }));
 
-vi.mock("@/lib/whatsapp", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/whatsapp")>();
-  return {
-    ...actual,
-    sendWhatsAppToOwner: sendWaMock,
-  };
-});
-
 import { ADMIN_COOKIE_NAME, createAdminSessionToken } from "@/lib/admin-auth";
 import { POST as attendancePOST } from "@/app/api/attendance/route";
 import { GET as adminAttendancesGET } from "@/app/api/admin/attendances/route";
@@ -46,6 +37,10 @@ import {
   PUT as adminShiftsPUT,
 } from "@/app/api/admin/shifts/route";
 import { PUT as adminEmployeesPUT } from "@/app/api/admin/employees/route";
+import {
+  GET as adminLeavesGET,
+  PATCH as adminLeavesPATCH,
+} from "@/app/api/admin/leaves/route";
 import nextConfig from "@/next.config";
 
 const EMP_ID = "11111111-1111-4111-8111-111111111111";
@@ -143,7 +138,6 @@ function makeAttendanceDb(insertOverride?: () => { data: unknown; error: { messa
 describe("T6 & T7: Upload hardening, race rollback, private photo proxy, input bounds & sanitized 500s", () => {
   beforeEach(() => {
     mockCookieStore.clear();
-    sendWaMock.mockClear();
     vi.stubEnv("NODE_ENV", "test");
     vi.stubEnv("ADMIN_PASSWORD", "StrongAdminPassword!2026");
     vi.stubEnv("ADMIN_SESSION_SECRET", "a".repeat(64));
@@ -225,7 +219,7 @@ describe("T6 & T7: Upload hardening, race rollback, private photo proxy, input b
     expect(db.mocks.remove).toHaveBeenCalledTimes(1);
   });
 
-  it("T6: stores relative storage path, signs URL for WA, and returns sanitized 500 on unexpected DB error", async () => {
+  it("T6: stores relative storage path and returns sanitized 500 on unexpected DB error", async () => {
     const okDb = makeAttendanceDb();
     mockSupabaseRef.current = okDb;
 
@@ -240,7 +234,7 @@ describe("T6 & T7: Upload hardening, race rollback, private photo proxy, input b
     const okBody = await okRes.json();
     expect(okBody.attendance.photo_url).toBe("");
     expect(okBody.attendance.device_id).toBe("");
-    expect(okDb.mocks.createSignedUrl).toHaveBeenCalledTimes(1);
+    expect(okBody.waSent).toBeUndefined();
     const insertCall = okDb.calls.find(
       (c) => c.table === "attendances" && c.op === "insert"
     );
@@ -267,6 +261,101 @@ describe("T6 & T7: Upload hardening, race rollback, private photo proxy, input b
     expect(errDb.mocks.remove).toHaveBeenCalledTimes(1);
     const errBody = await errRes.json();
     expect(JSON.stringify(errBody)).not.toContain("password authentication failed");
+  });
+
+  it("allows CLOCK_OUT after CLOCK_IN and stores NORMAL status", async () => {
+    const db = createMockSupabase({
+      tables: {
+        employees: {
+          select: () => ({
+            data: {
+              id: EMP_ID,
+              name: "Budi",
+              role: "Barista",
+              registered_device_id: "device-abc-123456",
+              is_active: true,
+            },
+            error: null,
+          }),
+        },
+        store_settings: {
+          select: () => ({
+            data: {
+              id: "22222222-2222-4222-8222-222222222222",
+              store_name: "Kopitiam",
+              latitude: -6.5971,
+              longitude: 106.806,
+              max_radius_meters: 50,
+              owner_wa_number: "",
+              max_break_minutes: 45,
+            },
+            error: null,
+          }),
+        },
+        shifts: {
+          select: () => ({
+            data: [
+              {
+                id: SHIFT_ID,
+                name: "Shift Pagi",
+                open_time: "00:00:00",
+                on_time_deadline: "23:59:59",
+                is_active: true,
+              },
+            ],
+            error: null,
+          }),
+        },
+        attendances: {
+          select: () => ({
+            data: [
+              {
+                id: ATT_ID,
+                employee_id: EMP_ID,
+                shift_id: SHIFT_ID,
+                attendance_type: "CLOCK_IN",
+                attendance_date: "2026-12-29",
+                server_timestamp: "2026-12-29T00:05:00.000Z",
+                status: "TEPAT_WAKTU",
+                late_minutes: 0,
+              },
+            ],
+            error: null,
+          }),
+          insert: () => ({
+            data: {
+              id: "55555555-5555-4555-8555-555555555555",
+              employee_id: EMP_ID,
+              shift_id: SHIFT_ID,
+              attendance_type: "CLOCK_OUT",
+              status: "NORMAL",
+            },
+            error: null,
+          }),
+        },
+      },
+    });
+    mockSupabaseRef.current = db;
+
+    const res = await attendancePOST(
+      new NextRequest("https://kopitiam.example.com/api/attendance", {
+        method: "POST",
+        headers: { "x-forwarded-for": "198.51.100.66" },
+        body: makeAttendanceForm({ attendance_type: "CLOCK_OUT" }),
+      })
+    );
+    expect(res.status).toBe(200);
+    const insertCall = db.calls.find(
+      (c) => c.table === "attendances" && c.op === "insert"
+    );
+    const insertedPayload = insertCall?.payload as {
+      attendance_type?: string;
+      status?: string;
+      shift_id?: string | null;
+    };
+    expect(insertedPayload.attendance_type).toBe("CLOCK_OUT");
+    expect(insertedPayload.status).toBe("NORMAL");
+    expect(insertedPayload.shift_id).toBe(SHIFT_ID);
   });
 
   it("T6: admin photo proxy requires auth, validates UUID, and streams private image with nosniff", async () => {
@@ -502,6 +591,98 @@ describe("T6 & T7: Upload hardening, race rollback, private photo proxy, input b
       })
     );
     expect(emptyEmpPut.status).toBe(400);
+
+    // POST /api/attendance rejects non-open requestedShiftId even if 1 other shift is open
+    mockSupabaseRef.current = makeAttendanceDb();
+    const badShiftAtt = await attendancePOST(
+      new NextRequest("https://kopitiam.example.com/api/attendance", {
+        method: "POST",
+        headers: { "x-forwarded-for": "198.51.100.77" },
+        body: makeAttendanceForm({
+          shift_id: "99999999-9999-4999-8999-999999999999",
+        }),
+      })
+    );
+    expect(badShiftAtt.status).toBe(400);
+
+    // GET /api/admin/attendances returns truncated: true when > 500 rows
+    const manyRows = Array.from({ length: 501 }, (_, i) => ({
+      id: `att-${i}`,
+      employee_id: EMP_ID,
+      photo_url: "",
+    }));
+    mockSupabaseRef.current = createMockSupabase({
+      tables: {
+        attendances: {
+          select: () => ({ data: manyRows, error: null }),
+        },
+      },
+    });
+    const truncRes = await adminAttendancesGET(
+      new NextRequest(
+        "https://kopitiam.example.com/api/admin/attendances?start=2026-12-01&end=2026-12-30"
+      )
+    );
+    expect(truncRes.status).toBe(200);
+    const truncBody = await truncRes.json();
+    expect(truncBody.truncated).toBe(true);
+    expect(truncBody.attendances).toHaveLength(500);
+
+    // GET & PATCH /api/admin/leaves
+    mockSupabaseRef.current = createMockSupabase({
+      tables: {
+        leave_requests: {
+          select: () => ({
+            data: [
+              {
+                id: ATT_ID,
+                employee_id: EMP_ID,
+                type: "IZIN",
+                date: "2026-12-30",
+                reason: "Urusan keluarga",
+                attachment_url: null,
+                status: "PENDING",
+                created_at: "2026-12-30T01:00:00.000Z",
+                employees: { name: "Budi", role: "Barista" },
+              },
+            ],
+            error: null,
+          }),
+          update: () => ({
+            data: {
+              id: ATT_ID,
+              employee_id: EMP_ID,
+              type: "IZIN",
+              date: "2026-12-30",
+              reason: "Urusan keluarga",
+              attachment_url: null,
+              status: "APPROVED",
+              created_at: "2026-12-30T01:00:00.000Z",
+              employees: { name: "Budi", role: "Barista" },
+            },
+            error: null,
+          }),
+        },
+      },
+    });
+    const leavesListRes = await adminLeavesGET();
+    expect(leavesListRes.status).toBe(200);
+    const leavesListBody = await leavesListRes.json();
+    expect(leavesListBody.leaves).toHaveLength(1);
+
+    const leavePatchRes = await adminLeavesPATCH(
+      new NextRequest("https://kopitiam.example.com/api/admin/leaves", {
+        method: "PATCH",
+        headers: {
+          "content-type": "application/json",
+          origin: "https://kopitiam.example.com",
+        },
+        body: JSON.stringify({ id: ATT_ID, status: "APPROVED" }),
+      })
+    );
+    expect(leavePatchRes.status).toBe(200);
+    const leavePatchBody = await leavePatchRes.json();
+    expect(leavePatchBody.leave.status).toBe("APPROVED");
   });
 });
 

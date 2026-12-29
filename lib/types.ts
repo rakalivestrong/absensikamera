@@ -1,14 +1,6 @@
-export type AttendanceType =
-  | "CLOCK_IN"
-  | "BREAK_START"
-  | "BREAK_END"
-  | "CLOCK_OUT";
+export type AttendanceType = "CLOCK_IN" | "CLOCK_OUT";
 
-export type AttendanceStatus =
-  | "TEPAT_WAKTU"
-  | "TERLAMBAT"
-  | "LEBIH_ISTIRAHAT"
-  | "NORMAL";
+export type AttendanceStatus = "TEPAT_WAKTU" | "TERLAMBAT" | "NORMAL";
 
 export type LeaveType = "IZIN" | "SAKIT" | "TUKAR_SHIFT";
 export type LeaveStatus = "PENDING" | "APPROVED" | "REJECTED";
@@ -84,7 +76,9 @@ export interface LeaveRequest {
   created_at?: string;
 }
 
-export type PublicLeaveRequest = Omit<LeaveRequest, "approval_token">;
+export type PublicLeaveRequest = Omit<LeaveRequest, "approval_token"> & {
+  employees?: { name: string; role: string } | null;
+};
 
 export interface EvaluatedShift extends Shift {
   window_state: "BEFORE_OPEN" | "ON_TIME" | "LATE_ALLOWED" | "CLOSED";

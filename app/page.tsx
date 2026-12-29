@@ -12,10 +12,14 @@ export default function HomePage() {
   const [checking, setChecking] = useState(true);
 
   useEffect(() => {
-    const savedToken = localStorage.getItem(TOKEN_STORAGE_KEY);
-    if (savedToken && savedToken.trim()) {
-      router.replace("/absen");
-      return;
+    try {
+      const savedToken = localStorage.getItem(TOKEN_STORAGE_KEY);
+      if (savedToken && savedToken.trim()) {
+        router.replace("/absen");
+        return;
+      }
+    } catch {
+      // ignore storage access errors in restricted WebViews
     }
     const timer = setTimeout(() => setChecking(false), 0);
     return () => clearTimeout(timer);

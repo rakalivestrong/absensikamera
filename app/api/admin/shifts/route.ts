@@ -1,7 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { isAdminAuthenticated, verifySameOrigin } from "@/lib/admin-auth";
 import { getSupabaseAdmin } from "@/lib/supabase-admin";
-import { timeToSeconds } from "@/lib/time";
 import {
   isValidStringLength,
   isValidTimeStr,
@@ -101,13 +100,6 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    if (timeToSeconds(openTime) > timeToSeconds(onTimeDeadline)) {
-      return NextResponse.json(
-        { error: "Jam buka shift tidak boleh lebih lambat dari batas tepat waktu." },
-        { status: 400, headers: NO_STORE_HEADERS }
-      );
-    }
-
     const supabase = getSupabaseAdmin();
     const { data, error } = await supabase
       .from("shifts")
@@ -187,18 +179,18 @@ export async function PUT(request: NextRequest) {
     const closeDeadline =
       typeof body.close_deadline === "string" && body.close_deadline.trim()
         ? body.close_deadline.trim()
-        : "23:59";
+        : undefined;
     const clockOutTime =
       typeof body.clock_out_time === "string" && body.clock_out_time.trim()
         ? body.clock_out_time.trim()
-        : "23:59";
+        : undefined;
 
     if (
       !isValidStringLength(name, 1, 60) ||
       !isValidTimeStr(openTime) ||
       !isValidTimeStr(onTimeDeadline) ||
-      !isValidTimeStr(closeDeadline) ||
-      !isValidTimeStr(clockOutTime)
+      (closeDeadline !== undefined && !isValidTimeStr(closeDeadline)) ||
+      (clockOutTime !== undefined && !isValidTimeStr(clockOutTime))
     ) {
       return NextResponse.json(
         {
@@ -209,30 +201,38 @@ export async function PUT(request: NextRequest) {
       );
     }
 
-    if (timeToSeconds(openTime) > timeToSeconds(onTimeDeadline)) {
-      return NextResponse.json(
-        { error: "Jam buka shift tidak boleh lebih lambat dari batas tepat waktu." },
-        { status: 400, headers: NO_STORE_HEADERS }
-      );
+    const updatePayload: Record<string, unknown> = {
+      name,
+      open_time: openTime,
+      on_time_deadline: onTimeDeadline,
+      is_active: Boolean(body.is_active),
+    };
+    if (closeDeadline !== undefined) {
+      updatePayload.close_deadline = closeDeadline;
+    }
+    if (clockOutTime !== undefined) {
+      updatePayload.clock_out_time = clockOutTime;
+    }
+    if (typeof body.requires_closing_checklist === "boolean") {
+      updatePayload.requires_closing_checklist =
+        body.requires_closing_checklist;
     }
 
     const supabase = getSupabaseAdmin();
     const { data, error } = await supabase
       .from("shifts")
-      .update({
-        name,
-        open_time: openTime,
-        on_time_deadline: onTimeDeadline,
-        close_deadline: closeDeadline,
-        clock_out_time: clockOutTime,
-        requires_closing_checklist: false,
-        is_active: Boolean(body.is_active),
-      })
+      .update(updatePayload)
       .eq("id", id)
       .select("*")
-      .single();
+      .maybeSingle();
 
     if (error) throw error;
+    if (!data) {
+      return NextResponse.json(
+        { error: "Shift tidak ditemukan." },
+        { status: 404, headers: NO_STORE_HEADERS }
+      );
+    }
     return NextResponse.json({ shift: data }, { headers: NO_STORE_HEADERS });
   } catch (err) {
     console.error("[PUT /api/admin/shifts]", err);

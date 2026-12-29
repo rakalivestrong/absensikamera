@@ -6,12 +6,43 @@ import {
 } from "./types";
 import { formatShortTime, timeToSeconds } from "./time";
 
+// ponytail: assumes overnight open->deadline late window is <= 8h before next day's open; use close_deadline if longer
+const MAX_OVERNIGHT_LATE_SECONDS = 8 * 3600;
+// ponytail: assumes overnight shift <= 18h so forgotten yesterday clock-out won't block today's shift
+const MAX_OVERNIGHT_SHIFT_MS = 18 * 3600 * 1000;
+
 export function evaluateShiftWindow(
   shift: Shift,
   nowSeconds: number
 ): EvaluatedShift {
   const openSec = timeToSeconds(shift.open_time);
   const onTimeSec = timeToSeconds(shift.on_time_deadline);
+
+  if (openSec > onTimeSec) {
+    if (nowSeconds >= openSec || nowSeconds <= onTimeSec) {
+      return {
+        ...shift,
+        window_state: "ON_TIME",
+        late_minutes: 0,
+        late_seconds: 0,
+      };
+    }
+    const lateSeconds = nowSeconds - onTimeSec;
+    if (lateSeconds <= MAX_OVERNIGHT_LATE_SECONDS) {
+      return {
+        ...shift,
+        window_state: "LATE_ALLOWED",
+        late_minutes: Math.floor(lateSeconds / 60),
+        late_seconds: lateSeconds,
+      };
+    }
+    return {
+      ...shift,
+      window_state: "BEFORE_OPEN",
+      late_minutes: 0,
+      late_seconds: 0,
+    };
+  }
 
   if (nowSeconds < openSec) {
     return {
@@ -40,6 +71,31 @@ export function evaluateShiftWindow(
   };
 }
 
+export function resolveActiveAttendanceSession(
+  rows: AttendanceRecord[],
+  todayDateStr: string,
+  yesterdayDateStr: string,
+  nowEpochMs: number
+): AttendanceRecord[] {
+  const todayRows = rows.filter((r) => r.attendance_date === todayDateStr);
+  if (todayRows.length > 0) return todayRows;
+
+  const yesterdayRows = rows.filter(
+    (r) => r.attendance_date === yesterdayDateStr
+  );
+  const clockIn = yesterdayRows.find((r) => r.attendance_type === "CLOCK_IN");
+  const clockOut = yesterdayRows.find((r) => r.attendance_type === "CLOCK_OUT");
+
+  if (clockIn && !clockOut) {
+    const clockInMs = new Date(clockIn.server_timestamp).getTime();
+    if (Number.isFinite(clockInMs) && nowEpochMs - clockInMs <= MAX_OVERNIGHT_SHIFT_MS) {
+      return yesterdayRows;
+    }
+  }
+
+  return todayRows;
+}
+
 export interface ComputedAttendanceState {
   stage: "NOT_CLOCKED_IN" | "WORKING" | "ON_BREAK" | "COMPLETED";
   allowedActions: AttendanceType[];
@@ -57,6 +113,7 @@ export function computeAttendanceState(
   );
 
   const clockInRecord = sorted.find((a) => a.attendance_type === "CLOCK_IN");
+  const clockOutRecord = sorted.find((a) => a.attendance_type === "CLOCK_OUT");
 
   if (!clockInRecord) {
     const openShifts = evaluatedShifts.filter(
@@ -94,6 +151,16 @@ export function computeAttendanceState(
 
   const activeShift =
     evaluatedShifts.find((s) => s.id === clockInRecord.shift_id) || null;
+
+  if (!clockOutRecord) {
+    return {
+      stage: "WORKING",
+      allowedActions: ["CLOCK_OUT"],
+      activeShift,
+      clockInLockReason: null,
+      breakStartedAt: null,
+    };
+  }
 
   return {
     stage: "COMPLETED",

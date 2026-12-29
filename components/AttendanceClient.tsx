@@ -51,31 +51,37 @@ const ACTION_META: Record<
     shortLabel: "MASUK",
     colorClass: "bg-[#4a2c18] hover:bg-[#3a2112] text-white",
   },
-  BREAK_START: {
-    label: "Mulai Istirahat",
-    shortLabel: "MULAI ISTIRAHAT",
-    colorClass: "bg-amber-600 hover:bg-amber-700 text-white",
-  },
-  BREAK_END: {
-    label: "Selesai Istirahat",
-    shortLabel: "SELESAI ISTIRAHAT",
-    colorClass: "bg-emerald-600 hover:bg-emerald-700 text-white",
-  },
   CLOCK_OUT: {
-    label: "Absen Pulang",
-    shortLabel: "PULANG",
+    label: "Absen Keluar",
+    shortLabel: "KELUAR",
     colorClass: "bg-stone-900 hover:bg-stone-800 text-white",
   },
 };
 
+function safeGetStorage(key: string): string | null {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function safeSetStorage(key: string, value: string): void {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // ignore storage access errors in restricted WebViews
+  }
+}
+
 function getOrCreateDeviceId(): string {
-  const existing = localStorage.getItem(DEVICE_STORAGE_KEY);
+  const existing = safeGetStorage(DEVICE_STORAGE_KEY);
   if (existing) return existing;
   const generated =
     typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
       ? crypto.randomUUID()
       : `dev_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
-  localStorage.setItem(DEVICE_STORAGE_KEY, generated);
+  safeSetStorage(DEVICE_STORAGE_KEY, generated);
   return generated;
 }
 
@@ -141,7 +147,7 @@ export default function AttendanceClient() {
       setDeviceId(devId);
 
       const resolved =
-        urlToken || localStorage.getItem(TOKEN_STORAGE_KEY) || "";
+        urlToken || safeGetStorage(TOKEN_STORAGE_KEY) || "";
       if (resolved) {
         setToken(resolved);
       } else {
@@ -192,7 +198,7 @@ export default function AttendanceClient() {
         }
 
         const typed = data as ServerStatusResponse;
-        localStorage.setItem(TOKEN_STORAGE_KEY, tk);
+        safeSetStorage(TOKEN_STORAGE_KEY, tk);
         if (
           typeof window !== "undefined" &&
           new URLSearchParams(window.location.search).has("token")
@@ -260,6 +266,7 @@ export default function AttendanceClient() {
 
   const refreshGps = useCallback(() => {
     if (typeof navigator === "undefined" || !navigator.geolocation) {
+      setGpsLoading(false);
       setGpsError("Browser HP tidak mendukung GPS / Geolocation.");
       return;
     }
@@ -369,9 +376,14 @@ export default function AttendanceClient() {
     return () => {
       cameraOpenRef.current = false;
       stopCamera();
+    };
+  }, [stopCamera]);
+
+  useEffect(() => {
+    return () => {
       if (capturedPreviewUrl) URL.revokeObjectURL(capturedPreviewUrl);
     };
-  }, [stopCamera, capturedPreviewUrl]);
+  }, [capturedPreviewUrl]);
 
   useEffect(() => {
     if (!cameraOpen || capturedPreviewUrl) return;
@@ -504,10 +516,12 @@ export default function AttendanceClient() {
       statusPreview =
         chosenShift.window_state === "ON_TIME"
           ? "TEPAT WAKTU"
-          : `TERLAMBAT ${formatLateDuration(
+          : `TERLAMBAT ABSEN ${formatLateDuration(
               chosenShift.late_seconds,
               chosenShift.late_minutes
             )}`;
+    } else if (activeAction === "CLOCK_OUT") {
+      statusPreview = "NORMAL";
     }
 
     const lines: Array<{ text: string; color: string; bold?: boolean }> = [
@@ -588,6 +602,8 @@ export default function AttendanceClient() {
     setCameraOpen(false);
     setActiveAction(null);
     setCapturedBlob(null);
+    setCameraError("");
+    setErrorMsg("");
     if (capturedPreviewUrl) {
       URL.revokeObjectURL(capturedPreviewUrl);
       setCapturedPreviewUrl("");
@@ -642,11 +658,7 @@ export default function AttendanceClient() {
       }
 
       handleCloseCamera();
-      setSuccessMsg(
-        `${ACTION_META[submittedAction].label} berhasil dicatat${
-          data.waSent ? " & laporan terkirim ke WA Owner." : "."
-        }`
-      );
+      setSuccessMsg(`${ACTION_META[submittedAction].label} berhasil dicatat.`);
       await fetchServerStatus(token, deviceId);
     } catch (err) {
       setErrorMsg(
@@ -687,9 +699,7 @@ export default function AttendanceClient() {
         throw new Error(data.error || "Gagal mengirim pengajuan.");
       }
       setLeaveReason("");
-      setSuccessMsg(
-        "Pengajuan berhasil dikirim ke Owner melalui WhatsApp untuk disetujui."
-      );
+      setSuccessMsg("Pengajuan berhasil dikirim dan dicatat.");
       await fetchServerStatus(token, deviceId);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Gagal mengirim izin.");
@@ -796,7 +806,8 @@ export default function AttendanceClient() {
             <ShieldAlert className="w-5 h-5 text-red-600 shrink-0 mt-0.5" />
             <p className="text-xs text-red-800 leading-relaxed">
               <strong>Perangkat Berbeda Terdeteksi:</strong> Absensi tetap
-              diizinkan, namun peringatan akan dikirim ke WhatsApp Owner.
+              diizinkan, namun status perangkat berbeda akan dicatat di log
+              Admin.
             </p>
           </div>
         )}
@@ -889,7 +900,9 @@ export default function AttendanceClient() {
                 <span className="text-xs font-semibold px-2.5 py-1 rounded-full bg-amber-100 text-[#4a2c18] shrink-0">
                   {statusData.state.stage === "NOT_CLOCKED_IN"
                     ? "Belum Absen Masuk"
-                    : "Sudah Absen Masuk"}
+                    : statusData.state.stage === "WORKING"
+                      ? "Sedang Bekerja"
+                      : "Absensi Selesai"}
                 </span>
               </div>
 
@@ -953,10 +966,10 @@ export default function AttendanceClient() {
                 <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-4 text-center space-y-1">
                   <CheckCircle2 className="w-7 h-7 text-emerald-600 mx-auto" />
                   <p className="text-sm font-bold text-emerald-900">
-                    Absen Masuk Hari Ini Tercatat
+                    Absensi Hari Ini Selesai
                   </p>
                   <p className="text-xs text-emerald-700">
-                    Terima kasih, selamat bekerja!
+                    Absen masuk & keluar hari ini sudah tercatat. Terima kasih!
                   </p>
                 </div>
               )}
@@ -1025,14 +1038,13 @@ export default function AttendanceClient() {
                         </div>
                         <span
                           className={`text-[10px] font-bold px-2 py-0.5 rounded-full shrink-0 text-right ${
-                            item.status === "TERLAMBAT" ||
-                            item.status === "LEBIH_ISTIRAHAT"
+                            item.status === "TERLAMBAT"
                               ? "bg-red-100 text-red-700"
                               : "bg-emerald-100 text-emerald-700"
                           }`}
                         >
                           {item.status === "TERLAMBAT"
-                            ? `TERLAMBAT ${formatLateDuration(
+                            ? `TERLAMBAT ABSEN ${formatLateDuration(
                                 lateSec,
                                 item.late_minutes
                               )}`
@@ -1112,7 +1124,7 @@ export default function AttendanceClient() {
                 className="w-full py-3 rounded-xl bg-[#4a2c18] hover:bg-[#3a2112] text-white text-sm font-bold flex items-center justify-center gap-2 disabled:opacity-50"
               >
                 <Send className="w-4 h-4" />
-                {leaveSubmitting ? "Mengirim..." : "Kirim ke Owner via WA"}
+                {leaveSubmitting ? "Mengirim..." : "Kirim Pengajuan"}
               </button>
             </form>
 

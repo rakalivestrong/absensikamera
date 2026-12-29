@@ -4,6 +4,7 @@ import { getWibParts } from "@/lib/time";
 import {
   computeAttendanceState,
   evaluateShiftWindow,
+  resolveActiveAttendanceSession,
 } from "@/lib/attendance-logic";
 import { checkRateLimit, getClientIp } from "@/lib/rate-limit";
 import { isValidToken } from "@/lib/validation";
@@ -91,13 +92,18 @@ export async function GET(request: NextRequest) {
 
     if (shiftError) throw shiftError;
 
-    const wib = getWibParts();
+    const now = new Date();
+    const wib = getWibParts(now);
+    const yesterdayDateStr = getWibParts(
+      new Date(now.getTime() - 86_400_000)
+    ).dateStr;
 
     const { data: attendanceRows, error: attError } = await supabase
       .from("attendances")
       .select("*, shifts(name, on_time_deadline)")
       .eq("employee_id", employee.id)
-      .eq("attendance_date", wib.dateStr)
+      .gte("attendance_date", yesterdayDateStr)
+      .lte("attendance_date", wib.dateStr)
       .order("server_timestamp", { ascending: true });
 
     if (attError) throw attError;
@@ -117,13 +123,17 @@ export async function GET(request: NextRequest) {
     const evaluatedShifts = shifts.map((s) =>
       evaluateShiftWindow(s, wib.secondsSinceMidnight)
     );
-    const todayAttendances = ((attendanceRows || []) as AttendanceRecord[]).map(
-      (row) => ({
-        ...row,
-        photo_url: "",
-        device_id: "",
-      })
+    const activeRows = resolveActiveAttendanceSession(
+      (attendanceRows || []) as AttendanceRecord[],
+      wib.dateStr,
+      yesterdayDateStr,
+      wib.epochMs
     );
+    const todayAttendances = activeRows.map((row) => ({
+      ...row,
+      photo_url: "",
+      device_id: "",
+    }));
     const state = computeAttendanceState(evaluatedShifts, todayAttendances);
 
     const hasRegisteredDevice = Boolean(employee.registered_device_id);

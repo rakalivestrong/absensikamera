@@ -51,7 +51,7 @@ export async function GET(request: NextRequest) {
       .gte("attendance_date", start)
       .lte("attendance_date", end)
       .order("server_timestamp", { ascending: false })
-      .limit(500);
+      .limit(501);
 
     if (employeeId) {
       query = query.eq("employee_id", employeeId);
@@ -60,14 +60,21 @@ export async function GET(request: NextRequest) {
     const { data, error } = await query;
     if (error) throw error;
 
-    const attendances = (data || []).map((row) => ({
+    const rows = data || [];
+    const truncated = rows.length > 500;
+    const sliced = truncated ? rows.slice(0, 500) : rows;
+
+    const attendances = sliced.map((row) => ({
       ...row,
       photo_url: row.photo_url
         ? `/api/admin/attendances/photo?id=${encodeURIComponent(String(row.id))}`
         : "",
     }));
 
-    return NextResponse.json({ attendances }, { headers: NO_STORE_HEADERS });
+    return NextResponse.json(
+      { attendances, truncated },
+      { headers: NO_STORE_HEADERS }
+    );
   } catch (err) {
     console.error("[GET /api/admin/attendances]", err);
     return NextResponse.json(

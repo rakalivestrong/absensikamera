@@ -1,8 +1,6 @@
 import crypto from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { getSupabaseAdmin } from "@/lib/supabase-admin";
-import { sendWhatsAppToOwner } from "@/lib/whatsapp";
-import { getTrustedAppOrigin } from "@/lib/origin";
 import {
   checkRateLimit,
   getClientIp,
@@ -13,7 +11,7 @@ import {
   isValidStringLength,
   isValidToken,
 } from "@/lib/validation";
-import { LeaveType, PublicLeaveRequest, StoreSettings } from "@/lib/types";
+import { LeaveType, PublicLeaveRequest } from "@/lib/types";
 
 const VALID_LEAVE_TYPES: LeaveType[] = ["IZIN", "SAKIT", "TUKAR_SHIFT"];
 const NO_STORE_HEADERS = { "Cache-Control": "no-store" };
@@ -108,13 +106,6 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const { data: storeRow } = await supabase
-      .from("store_settings")
-      .select("store_name, owner_wa_number")
-      .limit(1)
-      .maybeSingle();
-
-    const store = storeRow as Partial<StoreSettings> | null;
     const approvalToken = crypto.randomBytes(20).toString("hex");
 
     const { data: created, error: insertErr } = await supabase
@@ -134,34 +125,10 @@ export async function POST(request: NextRequest) {
 
     if (insertErr) throw insertErr;
 
-    const origin = getTrustedAppOrigin();
-    const approveUrl = `${origin}/api/leave/respond?token=${approvalToken}&action=APPROVED`;
-    const rejectUrl = `${origin}/api/leave/respond?token=${approvalToken}&action=REJECTED`;
-
-    const storeName = (store?.store_name || "Coffeeshop").toUpperCase();
-    const message = [
-      `*PENGAJUAN ${type.replace("_", " ")} - ${storeName}*`,
-      "",
-      `Nama: ${employee.name} (${employee.role})`,
-      `Jenis: ${type.replace("_", " ")}`,
-      `Tanggal: ${date}`,
-      `Alasan: ${reason}`,
-      "",
-      "Klik tautan di bawah untuk merespons:",
-      `✅ Setujui: ${approveUrl}`,
-      `❌ Tolak: ${rejectUrl}`,
-    ].join("\n");
-
-    const waResult = await sendWhatsAppToOwner({
-      message,
-      targetPhone: store?.owner_wa_number,
-    });
-
     return NextResponse.json(
       {
         success: true,
         leave: created as PublicLeaveRequest,
-        waSent: waResult.ok,
       },
       { headers: NO_STORE_HEADERS }
     );

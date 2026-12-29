@@ -2,10 +2,6 @@ import { NextRequest, NextResponse } from "next/server";
 import { isAdminAuthenticated, verifySameOrigin } from "@/lib/admin-auth";
 import { getSupabaseAdmin } from "@/lib/supabase-admin";
 import {
-  getWhatsAppConfigStatus,
-  normalizePhoneNumber,
-} from "@/lib/whatsapp";
-import {
   isValidLat,
   isValidLng,
   isValidStringLength,
@@ -32,7 +28,7 @@ export async function GET() {
       .maybeSingle();
     if (error) throw error;
     return NextResponse.json(
-      { settings: data, wa_status: getWhatsAppConfigStatus() },
+      { settings: data },
       { headers: NO_STORE_HEADERS }
     );
   } catch (err) {
@@ -66,7 +62,6 @@ export async function PUT(request: NextRequest) {
       latitude?: unknown;
       longitude?: unknown;
       max_radius_meters?: unknown;
-      owner_wa_number?: unknown;
       max_break_minutes?: unknown;
     };
     try {
@@ -92,9 +87,6 @@ export async function PUT(request: NextRequest) {
     const longitude = parseFiniteNumber(body.longitude);
     const rawRadius = parseFiniteNumber(body.max_radius_meters);
     const rawBreak = parseFiniteNumber(body.max_break_minutes);
-    const rawOwnerWa =
-      typeof body.owner_wa_number === "string" ? body.owner_wa_number : "";
-    const ownerWa = normalizePhoneNumber(rawOwnerWa);
 
     if (
       !isValidStringLength(storeName, 1, 100) ||
@@ -123,13 +115,6 @@ export async function PUT(request: NextRequest) {
       );
     }
 
-    if (ownerWa && !/^\d{10,15}$/.test(ownerWa)) {
-      return NextResponse.json(
-        { error: "Nomor WhatsApp Owner harus terdiri dari 10–15 digit angka." },
-        { status: 400, headers: NO_STORE_HEADERS }
-      );
-    }
-
     const maxRadius = Math.round(rawRadius);
     const maxBreak = Math.round(rawBreak);
 
@@ -139,7 +124,6 @@ export async function PUT(request: NextRequest) {
       latitude,
       longitude,
       max_radius_meters: maxRadius,
-      owner_wa_number: ownerWa,
       max_break_minutes: maxBreak,
       updated_at: new Date().toISOString(),
     };
@@ -153,19 +137,22 @@ export async function PUT(request: NextRequest) {
         .single();
       if (error) throw error;
       return NextResponse.json(
-        { settings: data, wa_status: getWhatsAppConfigStatus() },
+        { settings: data },
         { headers: NO_STORE_HEADERS }
       );
     }
 
     const { data, error } = await supabase
       .from("store_settings")
-      .insert(payload)
+      .insert({
+        ...payload,
+        owner_wa_number: "",
+      })
       .select("*")
       .single();
     if (error) throw error;
     return NextResponse.json(
-      { settings: data, wa_status: getWhatsAppConfigStatus() },
+      { settings: data },
       { headers: NO_STORE_HEADERS }
     );
   } catch (err) {

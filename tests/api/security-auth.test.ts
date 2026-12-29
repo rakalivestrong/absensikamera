@@ -25,14 +25,6 @@ vi.mock("@/lib/supabase-admin", () => ({
   }),
 }));
 
-vi.mock("@/lib/whatsapp", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/whatsapp")>();
-  return {
-    ...actual,
-    sendWhatsAppToOwner: vi.fn(async () => ({ ok: true })),
-  };
-});
-
 import {
   ADMIN_COOKIE_NAME,
   createAdminSessionToken,

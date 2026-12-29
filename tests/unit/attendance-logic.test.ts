@@ -1,7 +1,8 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import {
   computeAttendanceState,
   evaluateShiftWindow,
+  resolveActiveAttendanceSession,
 } from "@/lib/attendance-logic";
 import { haversineDistanceMeters } from "@/lib/geo";
 import {
@@ -12,7 +13,6 @@ import {
   timeToMinutes,
   timeToSeconds,
 } from "@/lib/time";
-import { normalizePhoneNumber, sendWhatsAppToOwner } from "@/lib/whatsapp";
 import type { AttendanceRecord, Shift } from "@/lib/types";
 
 const morningShift: Shift = {
@@ -56,7 +56,7 @@ describe("attendance-logic (ported from scripts/check-attendance-logic.ts)", () 
     expect(veryLate.window_state).toBe("LATE_ALLOWED");
   });
 
-  it("allows only CLOCK_IN before punching, then transitions to COMPLETED", () => {
+  it("allows CLOCK_IN before punching, transitions to WORKING (allowing CLOCK_OUT), then COMPLETED", () => {
     const late = evaluateShiftWindow(morningShift, 8 * 3600 + 17 * 60 + 5);
 
     const beforeClockIn = computeAttendanceState([late], []);
@@ -84,9 +84,26 @@ describe("attendance-logic (ported from scripts/check-attendance-logic.ts)", () 
     };
 
     const afterClockIn = computeAttendanceState([late], [clockInRecord]);
-    expect(afterClockIn.stage).toBe("COMPLETED");
-    expect(afterClockIn.allowedActions).toEqual([]);
+    expect(afterClockIn.stage).toBe("WORKING");
+    expect(afterClockIn.allowedActions).toEqual(["CLOCK_OUT"]);
     expect(afterClockIn.activeShift?.id).toBe("s1");
+
+    const clockOutRecord: AttendanceRecord = {
+      ...clockInRecord,
+      id: "a2",
+      attendance_type: "CLOCK_OUT",
+      server_timestamp: "2026-12-04T08:00:00.000Z",
+      status: "NORMAL",
+      late_minutes: 0,
+    };
+
+    const afterClockOut = computeAttendanceState(
+      [late],
+      [clockInRecord, clockOutRecord]
+    );
+    expect(afterClockOut.stage).toBe("COMPLETED");
+    expect(afterClockOut.allowedActions).toEqual([]);
+    expect(afterClockOut.activeShift?.id).toBe("s1");
   });
 
   it("handles empty shifts, all-upcoming shifts, and multiple open shifts", () => {
@@ -113,6 +130,61 @@ describe("attendance-logic (ported from scripts/check-attendance-logic.ts)", () 
     );
     expect(bothOpen.allowedActions).toEqual(["CLOCK_IN"]);
     expect(bothOpen.activeShift).toBeNull();
+  });
+
+  it("supports overnight shift windows and midnight-crossing CLOCK_OUT sessions", () => {
+    const nightShift: Shift = {
+      id: "s-night",
+      name: "Shift Malam",
+      open_time: "23:50:00",
+      on_time_deadline: "00:10:00",
+      is_active: true,
+    };
+
+    expect(evaluateShiftWindow(nightShift, 23 * 3600 + 55 * 60).window_state).toBe("ON_TIME");
+    expect(evaluateShiftWindow(nightShift, 5 * 60).window_state).toBe("ON_TIME");
+    const lateNight = evaluateShiftWindow(nightShift, 25 * 60);
+    expect(lateNight.window_state).toBe("LATE_ALLOWED");
+    expect(lateNight.late_minutes).toBe(15);
+    expect(evaluateShiftWindow(nightShift, 12 * 3600).window_state).toBe("BEFORE_OPEN");
+
+    const openClockIn: AttendanceRecord = {
+      id: "a-night-in",
+      employee_id: "e1",
+      shift_id: "s-night",
+      attendance_type: "CLOCK_IN",
+      attendance_date: "2026-12-29",
+      server_timestamp: "2026-12-29T09:00:00.000Z", // 16:00 WIB
+      status: "TEPAT_WAKTU",
+      late_minutes: 0,
+      latitude: 0,
+      longitude: 0,
+      distance_meters: 5,
+      gps_accuracy: 10,
+      photo_url: "",
+      device_id: "d1",
+      is_different_device: false,
+      closing_checklist: null,
+    };
+
+    // At 00:15 WIB on 2026-12-30 (17:15 UTC on 2026-12-29), open shift from 2026-12-29 is active
+    const active = resolveActiveAttendanceSession(
+      [openClockIn],
+      "2026-12-30",
+      "2026-12-29",
+      Date.parse("2026-12-29T17:15:00.000Z")
+    );
+    expect(active).toHaveLength(1);
+    expect(active[0].id).toBe("a-night-in");
+
+    // Stale (>18h) forgotten clock-in from yesterday does not block today
+    const stale = resolveActiveAttendanceSession(
+      [openClockIn],
+      "2026-12-30",
+      "2026-12-29",
+      Date.parse("2026-12-30T04:00:00.000Z")
+    );
+    expect(stale).toHaveLength(0);
   });
 });
 
@@ -148,55 +220,5 @@ describe("geo helpers", () => {
     const d = haversineDistanceMeters(-6.5971, 106.806, -6.5981, 106.806);
     expect(d).toBeGreaterThanOrEqual(108);
     expect(d).toBeLessThanOrEqual(114);
-  });
-});
-
-describe("whatsapp phone normalization & SSRF gateway host checks", () => {
-  afterEach(() => {
-    vi.unstubAllEnvs();
-    vi.unstubAllGlobals();
-  });
-
-  it("normalizes Indonesian phone formats cleanly", () => {
-    expect(normalizePhoneNumber("0812-3456-7890")).toBe("6281234567890");
-    expect(normalizePhoneNumber("+62 (812) 3456 7890")).toBe("6281234567890");
-    expect(normalizePhoneNumber("8123456789")).toBe("628123456789");
-    expect(normalizePhoneNumber("   ")).toBe("");
-  });
-
-  it("allows normal fc* HTTPS hostnames while blocking IPv4-mapped IPv6 and CGNAT in production", async () => {
-    const fetchMock = vi.fn(async () => new Response("ok", { status: 200 }));
-    vi.stubGlobal("fetch", fetchMock);
-    vi.stubEnv("NODE_ENV", "production");
-    vi.stubEnv("WA_GATEWAY_TOKEN", "test-wa-token");
-
-    // Normal domain starting with "fc" must be allowed
-    vi.stubEnv("WA_GATEWAY_URL", "https://fcm.googleapis.com/send");
-    const okRes = await sendWhatsAppToOwner({
-      message: "test",
-      targetPhone: "081234567890",
-    });
-    expect(okRes.ok).toBe(true);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(
-      (fetchMock.mock.calls[0] as unknown as [string, RequestInit])[1]?.redirect
-    ).toBe("error");
-
-    fetchMock.mockClear();
-
-    // Blocked hosts in production: IPv4-mapped IPv6, unspecified IPv6, and IPv4 CGNAT
-    for (const blockedUrl of [
-      "https://[::ffff:127.0.0.1]/send",
-      "https://[::]/send",
-      "https://100.64.0.1/send",
-    ]) {
-      vi.stubEnv("WA_GATEWAY_URL", blockedUrl);
-      const res = await sendWhatsAppToOwner({
-        message: "test",
-        targetPhone: "081234567890",
-      });
-      expect(res.ok, `expected ${blockedUrl} to be blocked`).toBe(false);
-    }
-    expect(fetchMock).not.toHaveBeenCalled();
   });
 });

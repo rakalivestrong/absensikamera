@@ -1,15 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getSupabaseAdmin } from "@/lib/supabase-admin";
 import { timingSafeStringEqual } from "@/lib/admin-auth";
-import {
-  formatLateDuration,
-  formatShortTime,
-  getLateSecondsFromRecord,
-  getWibParts,
-  timeToMinutes,
-} from "@/lib/time";
-import { sendWhatsAppToOwner } from "@/lib/whatsapp";
-import { Shift, StoreSettings } from "@/lib/types";
+import { getWibParts, timeToMinutes } from "@/lib/time";
+import { Shift } from "@/lib/types";
 
 const NO_STORE_HEADERS = { "Cache-Control": "no-store" };
 
@@ -54,14 +47,6 @@ export async function GET(request: NextRequest) {
     const supabase = getSupabaseAdmin();
     const wib = getWibParts();
 
-    const { data: storeRow } = await supabase
-      .from("store_settings")
-      .select("*")
-      .limit(1)
-      .maybeSingle();
-    const store = storeRow as StoreSettings | null;
-    const storeName = (store?.store_name || "Coffeeshop").toUpperCase();
-
     if (mode === "opening-alert") {
       const { data: shiftRows, error: shiftErr } = await supabase
         .from("shifts")
@@ -94,25 +79,10 @@ export async function GET(request: NextRequest) {
       if (countErr) throw countErr;
 
       if (passed5Min && (count ?? 0) === 0) {
-        const message = [
-          `🚨 *ALERT BUKA TOKO - ${storeName}*`,
-          "",
-          `Tanggal: ${wib.dateStr}`,
-          `Waktu Saat Ini: ${wib.timeStr} WIB`,
-          `Shift: ${morningShift.name} (buka ${formatShortTime(morningShift.open_time)} WIB)`,
-          "",
-          "Belum ada satu pun karyawan yang melakukan Absen Masuk (CLOCK_IN) hari ini!",
-        ].join("\n");
-
-        const waResult = await sendWhatsAppToOwner({
-          message,
-          targetPhone: store?.owner_wa_number,
-        });
         return NextResponse.json(
           {
             ok: true,
             alertTriggered: true,
-            waSent: waResult.ok,
           },
           { headers: NO_STORE_HEADERS }
         );
@@ -141,54 +111,26 @@ export async function GET(request: NextRequest) {
       employee_id: string;
       attendance_type: string;
       status: string;
-      late_minutes: number;
-      server_timestamp: string;
-      employees: { name: string; role: string } | null;
-      shifts: { name: string; on_time_deadline?: string | null } | null;
     }
 
     const records = (rows || []) as DigestRow[];
-    const clockedInMap = new Map<string, DigestRow>();
-    const lateList: string[] = [];
+    const clockedInSet = new Set<string>();
+    let lateCount = 0;
 
     for (const r of records) {
-      const empLabel = `${r.employees?.name || "Unknown"} (${r.employees?.role || "-"})`;
       if (r.attendance_type === "CLOCK_IN") {
-        clockedInMap.set(r.employee_id, r);
+        clockedInSet.add(r.employee_id);
         if (r.status === "TERLAMBAT") {
-          const lateSec = getLateSecondsFromRecord(
-            r.server_timestamp,
-            r.shifts?.on_time_deadline,
-            r.late_minutes
-          );
-          lateList.push(
-            `- ${empLabel}: terlambat ${formatLateDuration(lateSec, r.late_minutes)}`
-          );
+          lateCount += 1;
         }
       }
     }
 
-    const lines = [
-      `📊 *REKAP HARIAN ABSENSI - ${storeName}*`,
-      `Tanggal: ${wib.dateStr} (${wib.timeStr} WIB)`,
-      "",
-      `Total Karyawan Hadir: ${clockedInMap.size} orang`,
-      "",
-      `*Terlambat (${lateList.length}):*`,
-      lateList.length > 0 ? lateList.join("\n") : "- Tidak ada",
-    ];
-
-    const waResult = await sendWhatsAppToOwner({
-      message: lines.join("\n"),
-      targetPhone: store?.owner_wa_number,
-    });
-
     return NextResponse.json(
       {
         ok: true,
-        totalPresent: clockedInMap.size,
-        lateCount: lateList.length,
-        waSent: waResult.ok,
+        totalPresent: clockedInSet.size,
+        lateCount,
       },
       { headers: NO_STORE_HEADERS }
     );

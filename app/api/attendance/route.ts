@@ -1,13 +1,13 @@
 import crypto from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { getSupabaseAdmin } from "@/lib/supabase-admin";
-import { formatLateDuration, getWibParts } from "@/lib/time";
+import { getWibParts } from "@/lib/time";
 import { haversineDistanceMeters } from "@/lib/geo";
 import {
   computeAttendanceState,
   evaluateShiftWindow,
+  resolveActiveAttendanceSession,
 } from "@/lib/attendance-logic";
-import { sendWhatsAppToOwner } from "@/lib/whatsapp";
 import {
   checkRateLimit,
   getClientIp,
@@ -34,15 +34,13 @@ import {
   StoreSettings,
 } from "@/lib/types";
 
-const VALID_TYPES: AttendanceType[] = ["CLOCK_IN"];
+const VALID_TYPES: AttendanceType[] = ["CLOCK_IN", "CLOCK_OUT"];
 const NO_STORE_HEADERS = { "Cache-Control": "no-store" };
 const MAX_ATTENDANCE_BODY_BYTES = 3 * 1024 * 1024; // 3 MB multipart ceiling
 
 const TYPE_LABELS: Record<AttendanceType, string> = {
   CLOCK_IN: "ABSEN MASUK",
-  BREAK_START: "MULAI ISTIRAHAT",
-  BREAK_END: "SELESAI ISTIRAHAT",
-  CLOCK_OUT: "ABSEN PULANG",
+  CLOCK_OUT: "ABSEN KELUAR",
 };
 
 export async function POST(request: NextRequest) {
@@ -122,7 +120,7 @@ export async function POST(request: NextRequest) {
       return NextResponse.json(
         {
           error:
-            "Hanya absen masuk yang tersedia atau data absensi tidak lengkap.",
+            "Data absensi tidak lengkap atau jenis absensi tidak valid.",
         },
         { status: 400, headers: NO_STORE_HEADERS }
       );
@@ -244,12 +242,16 @@ export async function POST(request: NextRequest) {
 
     const now = new Date();
     const wib = getWibParts(now);
+    const yesterdayDateStr = getWibParts(
+      new Date(now.getTime() - 86_400_000)
+    ).dateStr;
 
-    const { data: todayRows, error: attErr } = await supabase
+    const { data: attendanceRows, error: attErr } = await supabase
       .from("attendances")
       .select("*")
       .eq("employee_id", employee.id)
-      .eq("attendance_date", wib.dateStr)
+      .gte("attendance_date", yesterdayDateStr)
+      .lte("attendance_date", wib.dateStr)
       .order("server_timestamp", { ascending: true });
 
     if (attErr) throw attErr;
@@ -258,7 +260,12 @@ export async function POST(request: NextRequest) {
     const evaluatedShifts = shifts.map((s) =>
       evaluateShiftWindow(s, wib.secondsSinceMidnight)
     );
-    const todayAttendances = (todayRows || []) as AttendanceRecord[];
+    const todayAttendances = resolveActiveAttendanceSession(
+      (attendanceRows || []) as AttendanceRecord[],
+      wib.dateStr,
+      yesterdayDateStr,
+      wib.epochMs
+    );
     const currentState = computeAttendanceState(
       evaluatedShifts,
       todayAttendances
@@ -275,44 +282,73 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    let resolvedShift = currentState.activeShift;
+    let resolvedShiftId: string | null = currentState.activeShift?.id || null;
     let status: AttendanceStatus = "TEPAT_WAKTU";
     let lateMinutes = 0;
-    let lateSeconds = 0;
+    let attendanceDate = wib.dateStr;
 
-    const openShifts = evaluatedShifts.filter(
-      (s) => s.window_state === "ON_TIME" || s.window_state === "LATE_ALLOWED"
-    );
-
-    resolvedShift =
-      openShifts.find((s) => s.id === requestedShiftId) ||
-      (openShifts.length === 1 ? openShifts[0] : null);
-
-    if (!resolvedShift) {
-      return NextResponse.json(
-        { error: "Shift yang dipilih belum buka untuk absen masuk." },
-        { status: 400, headers: NO_STORE_HEADERS }
+    if (attendanceType === "CLOCK_IN") {
+      const openShifts = evaluatedShifts.filter(
+        (s) => s.window_state === "ON_TIME" || s.window_state === "LATE_ALLOWED"
       );
-    }
 
-    if (resolvedShift.window_state === "ON_TIME") {
-      status = "TEPAT_WAKTU";
-      lateMinutes = 0;
-      lateSeconds = 0;
+      const resolvedShift = requestedShiftId
+        ? openShifts.find((s) => s.id === requestedShiftId) || null
+        : openShifts.length === 1
+          ? openShifts[0]
+          : null;
+
+      if (!resolvedShift) {
+        return NextResponse.json(
+          { error: "Shift yang dipilih belum buka untuk absen masuk." },
+          { status: 400, headers: NO_STORE_HEADERS }
+        );
+      }
+
+      resolvedShiftId = resolvedShift.id;
+      if (resolvedShift.window_state === "ON_TIME") {
+        status = "TEPAT_WAKTU";
+        lateMinutes = 0;
+      } else {
+        status = "TERLAMBAT";
+        lateMinutes = resolvedShift.late_minutes;
+      }
     } else {
-      status = "TERLAMBAT";
-      lateMinutes = resolvedShift.late_minutes;
-      lateSeconds = resolvedShift.late_seconds;
+      const clockInRec = todayAttendances.find(
+        (a) => a.attendance_type === "CLOCK_IN"
+      );
+      resolvedShiftId =
+        currentState.activeShift?.id || clockInRec?.shift_id || null;
+      attendanceDate = clockInRec?.attendance_date || wib.dateStr;
+      status = "NORMAL";
+      lateMinutes = 0;
     }
 
-    // Device fingerprinting
+    // Device fingerprinting (atomic first-registration to avoid parallel-request race)
     let isDifferentDevice = false;
     if (!employee.registered_device_id) {
-      const { error: devUpdateErr } = await supabase
+      const { data: claimed, error: devUpdateErr } = await supabase
         .from("employees")
         .update({ registered_device_id: deviceId })
-        .eq("id", employee.id);
+        .eq("id", employee.id)
+        .is("registered_device_id", null)
+        .select("registered_device_id")
+        .maybeSingle();
       if (devUpdateErr) throw devUpdateErr;
+      if (!claimed) {
+        const { data: latestEmp, error: refetchErr } = await supabase
+          .from("employees")
+          .select("registered_device_id")
+          .eq("id", employee.id)
+          .maybeSingle();
+        if (refetchErr) throw refetchErr;
+        if (
+          latestEmp?.registered_device_id &&
+          latestEmp.registered_device_id !== deviceId
+        ) {
+          isDifferentDevice = true;
+        }
+      }
     } else if (employee.registered_device_id !== deviceId) {
       isDifferentDevice = true;
     }
@@ -340,9 +376,9 @@ export async function POST(request: NextRequest) {
       .from("attendances")
       .insert({
         employee_id: employee.id,
-        shift_id: resolvedShift?.id || null,
+        shift_id: resolvedShiftId,
         attendance_type: attendanceType,
-        attendance_date: wib.dateStr,
+        attendance_date: attendanceDate,
         server_timestamp: now.toISOString(),
         status,
         late_minutes: lateMinutes,
@@ -382,54 +418,10 @@ export async function POST(request: NextRequest) {
       throw insertErr;
     }
 
-    // Generate short-lived signed URL (5 min) for WhatsApp image delivery
-    let signedImageUrl: string | undefined;
-    try {
-      const { data: signedData } = await supabase.storage
-        .from(ATTENDANCE_PHOTO_BUCKET)
-        .createSignedUrl(filePath, 300);
-      signedImageUrl = signedData?.signedUrl || undefined;
-    } catch (signErr) {
-      console.warn("[Attendance] Gagal membuat signed URL WA:", signErr);
-    }
-
-    // Format WhatsApp message to Owner
-    const statusText =
-      status === "TEPAT_WAKTU"
-        ? "TEPAT WAKTU"
-        : `TERLAMBAT ${formatLateDuration(lateSeconds, lateMinutes)}`;
-
-    const deviceText = isDifferentDevice
-      ? "⚠️ PERINGATAN: PERANGKAT BERBEDA"
-      : "Perangkat Terdaftar";
-
-    const lines = [
-      `*LAPORAN ABSENSI - ${store.store_name.toUpperCase()}*`,
-      "",
-      `Nama: ${employee.name} (${employee.role})`,
-      `Jenis: ${TYPE_LABELS[attendanceType]}`,
-      `Shift: ${resolvedShift ? resolvedShift.name : "-"}`,
-      `Waktu: ${wib.displayStr}`,
-      `Status: ${statusText}`,
-      `Jarak: ${distanceMeters} meter (akurasi ${Math.round(gpsAccuracy)} m)`,
-      `Perangkat: ${deviceText}`,
-    ];
-
-    const waResult = await sendWhatsAppToOwner({
-      message: lines.join("\n"),
-      imageUrl: signedImageUrl,
-      targetPhone: store.owner_wa_number,
-    });
-
-    if (!waResult.ok) {
-      console.warn("[Attendance] WA tidak terkirim:", waResult.error);
-    }
-
     return NextResponse.json(
       {
         success: true,
         attendance: { ...inserted, photo_url: "", device_id: "" },
-        waSent: waResult.ok,
       },
       { headers: NO_STORE_HEADERS }
     );
